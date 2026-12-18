@@ -7,6 +7,7 @@
 #include <utils/PixelFormat.h>
 #include <base/Grabber.h>
 #include <grabber/GrabberWorker.h>
+#include <grabber/linux/v4l2/FrameOwnership.h>
 #include <utils/Components.h>
 
 #include <turbojpeg.h>
@@ -70,6 +71,13 @@ private:
 
 	void stop_capturing();
 
+	// Join workers and invalidate pending completion callbacks before a
+	// stream restart or in-place LUT replacement.
+	void applyCalibrationLut(MemoryBuffer<uint8_t>* lut);
+	void drainWorkers(bool requeue);
+	bool completeWorkerFrame(unsigned int workerIndex, quint64 sourceCount);
+	void requeueWorkerBuffer(unsigned int workerIndex);
+
 	bool process_image(v4l2_buffer* buf, const void* frameImageBuffer, int size);
 
 	int xioctl(int request, void* arg);
@@ -100,4 +108,5 @@ private:
 	std::vector<buffer> _buffers;
 	QSocketNotifier*	_streamNotifier;	
 	GrabberManager      _V4L2WorkerManager;
+	V4L2Capture::FrameOwnership _workerFrames;
 };

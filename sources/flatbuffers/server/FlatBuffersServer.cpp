@@ -8,6 +8,7 @@
 #include <utils/GlobalSignals.h>
 #include <base/HyperHdrManager.h>
 #include <utils/FrameDecoder.h>
+#include <utils/CalibrationLutPolicy.h>
 
 // qt
 #include <QJsonObject>
@@ -433,11 +434,26 @@ void FlatBuffersServer::handlerImageReceived(int priority, FlatBuffersParser::Fl
 
 void FlatBuffersServer::signalSetLutHandler(MemoryBuffer<uint8_t>* lut)
 {
-	if (lut != nullptr && _lut.size() >= lut->size())
+	// The calibrator broadcasts its temporary identity LUT to all receivers.
+	// RGB network input without HDR deliberately has no LUT allocation.
+	if (!CalibrationLutPolicy::required(_hdrToneMappingEnabled != 0, _currentLutPixelFormat == PixelFormat::YUYV))
 	{
-		memcpy(_lut.data(), lut->data(), lut->size());
-		Info(_log, "The byte array loaded into LUT");
+		Debug(_log, "Calibration LUT ignored: network RGB tone mapping is disabled");
+		return;
 	}
-	else
-		Error(_log, "Could not set LUT: current size = {:d}, incoming size = {:d}", _lut.size(), (lut != nullptr) ? lut->size() : 0);
+
+	const auto result = CalibrationLutPolicy::install(_lut, lut);
+	if (result == CalibrationLutPolicy::InstallResult::InvalidInput)
+	{
+		Error(_log, "Invalid calibration LUT: incoming size = {:d}", (lut != nullptr) ? lut->size() : 0);
+		return;
+	}
+	if (result == CalibrationLutPolicy::InstallResult::AllocationFailed)
+	{
+		_lutBufferInit = false;
+		Error(_log, "Could not allocate network calibration LUT");
+		return;
+	}
+	_lutBufferInit = true;
+	Info(_log, "The byte array loaded into network calibration LUT");
 }

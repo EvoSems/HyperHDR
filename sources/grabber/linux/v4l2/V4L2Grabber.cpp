@@ -50,6 +50,7 @@
 #include <base/HyperHdrInstance.h>
 #include <grabber/GrabberWorker.h>
 #include <utils/GlobalSignals.h>
+#include <utils/CalibrationLutPolicy.h>
 
 #include <grabber/linux/v4l2/V4L2Grabber.h>
 
@@ -97,6 +98,11 @@ V4L2Grabber::V4L2Grabber(const QString& device, const QString& configurationPath
 	, _streamNotifier(nullptr)
 
 {
+	// The inherited handler copies a LUT while V4L2 workers can still be
+	// decoding with it. Route temporary calibration LUTs through our drain.
+	disconnect(GlobalSignals::getInstance(), &GlobalSignals::SignalSetLut, this, &Grabber::signalSetLutHandler);
+	connect(GlobalSignals::getInstance(), &GlobalSignals::SignalSetLut, this, &V4L2Grabber::applyCalibrationLut, Qt::BlockingQueuedConnection);
+
 	// Refresh devices
 	getV4L2devices();
 
@@ -145,16 +151,20 @@ void V4L2Grabber::setHdrToneMappingEnabled(int mode)
 		else
 			Warning(_log, "setHdrToneMappingMode to: enable, but the LUT file is currently unloaded");
 
-		if (_V4L2WorkerManager.isActive())
+		if (_initialized && _streamNotifier != nullptr && _streamNotifier->isEnabled() && _V4L2WorkerManager.isActive())
 		{
 			Debug(_log, "setHdrToneMappingMode replacing LUT and restarting");
-			_V4L2WorkerManager.Stop();
+			_streamNotifier->setEnabled(false);
+			// Keep the kernel stream alive but reclaim every outstanding
+			// buffer before changing the LUT or reusing worker slots.
+			drainWorkers(true);
 			if ((_actualVideoFormat == PixelFormat::YUYV) || (_actualVideoFormat == PixelFormat::UYVY) || (_actualVideoFormat == PixelFormat::I420) || (_actualVideoFormat == PixelFormat::NV12)
 				|| (_actualVideoFormat == PixelFormat::P010) || (_actualVideoFormat == PixelFormat::MJPEG))
 				loadLutFile(PixelFormat::YUYV);
 			else
 				loadLutFile((_actualVideoFormat == PixelFormat::BGR24 || _actualVideoFormat == PixelFormat::RGB24_V4L2) ? _actualVideoFormat : PixelFormat::RGB24);
 			_V4L2WorkerManager.Start();
+			_streamNotifier->setEnabled(true);
 		}
 		emit SignalSetNewComponentStateToAllInstances(hyperhdr::Components::COMP_HDR, (mode != 0));
 	}
@@ -164,6 +174,7 @@ void V4L2Grabber::setHdrToneMappingEnabled(int mode)
 
 V4L2Grabber::~V4L2Grabber()
 {
+	disconnect(GlobalSignals::getInstance(), &GlobalSignals::SignalSetLut, this, &V4L2Grabber::applyCalibrationLut);
 	V4L2Grabber::uninit();
 }
 
@@ -647,10 +658,12 @@ void V4L2Grabber::stop()
 {
 	if (_streamNotifier != nullptr && _streamNotifier->isEnabled())
 	{
-		_V4L2WorkerManager.Stop();
+		_streamNotifier->setEnabled(false);
+		// STREAMOFF returns all outstanding driver buffers. Do not issue
+		// QBUF for queued completions from this abandoned stream.
+		drainWorkers(false);
 
 		stop_capturing();
-		_streamNotifier->setEnabled(false);
 		uninit_device();
 		close_device();
 		_initialized = false;
@@ -1245,6 +1258,7 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 			if (_V4L2WorkerManager.workers.empty())
 			{
 				_V4L2WorkerManager.InitWorkers();
+				_workerFrames.reset(_V4L2WorkerManager.workers.size());
 				Debug(_log, "Worker's thread count  = {:d}", _V4L2WorkerManager.workersCount);
 
 				for (unsigned int i = 0; i < _V4L2WorkerManager.workersCount && i < _V4L2WorkerManager.workers.size(); i++)
@@ -1283,6 +1297,13 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 							}
 						}
 
+						if (!_workerFrames.claim(i, processFrameIndex))
+						{
+							Error(_log, "Worker {:d} already owns a capture buffer", i);
+							// The previously owned buffer must not be disturbed.
+							return false;
+						}
+
 						bool directAccess = !(_signalAutoDetectionEnabled || _signalDetectionEnabled || isCalibrating() );
 						_V4L2WorkerManager.workers[i]->setup(
 							i,
@@ -1309,45 +1330,97 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 	return frameSend;
 }
 
+void V4L2Grabber::applyCalibrationLut(MemoryBuffer<uint8_t>* lut)
+{
+	if (!_initialized || _streamNotifier == nullptr || !_streamNotifier->isEnabled())
+		return;
+
+	const bool yuv = _actualVideoFormat == PixelFormat::YUYV || _actualVideoFormat == PixelFormat::UYVY ||
+		_actualVideoFormat == PixelFormat::I420 || _actualVideoFormat == PixelFormat::NV12 ||
+		_actualVideoFormat == PixelFormat::P010;
+	if (!CalibrationLutPolicy::required(_hdrToneMappingEnabled != 0, yuv))
+		return;
+	if (lut == nullptr || !CalibrationLutPolicy::valid(lut->data(), lut->size()))
+	{
+		Error(_log, "Invalid temporary video calibration LUT");
+		return;
+	}
+
+	_streamNotifier->setEnabled(false);
+	drainWorkers(true);
+	const auto result = CalibrationLutPolicy::install(_lut, lut);
+	_lutBufferInit = result == CalibrationLutPolicy::InstallResult::Installed;
+	if (_lutBufferInit)
+		Info(_log, "The byte array loaded into LUT");
+	else
+		Error(_log, "Could not allocate temporary video calibration LUT");
+
+	_V4L2WorkerManager.Start();
+	_streamNotifier->setEnabled(true);
+}
+
+void V4L2Grabber::requeueWorkerBuffer(unsigned int workerIndex)
+{
+	auto* buffer = _V4L2WorkerManager.workers[workerIndex]->GetV4L2Buffer();
+	if (xioctl(VIDIOC_QBUF, buffer) == -1)
+	{
+		const int errorCode = errno;
+		Error(_log, "VIDIOC_QBUF failed for worker {:d}, buffer {:d}: error {:d}, {:s}",
+			workerIndex, buffer->index, errorCode, strerror(errorCode));
+	}
+}
+
+void V4L2Grabber::drainWorkers(bool requeue)
+{
+	// Stop() waits for every worker; no decoder can still read an mmap
+	// buffer or the old LUT when it returns.
+	_V4L2WorkerManager.Stop();
+	for (unsigned int i = 0; i < _V4L2WorkerManager.workers.size(); ++i)
+	{
+		if (_workerFrames.release(i) && requeue && _fileDescriptor >= 0)
+			requeueWorkerBuffer(i);
+		_V4L2WorkerManager.workers[i]->noBusy();
+	}
+}
+
+bool V4L2Grabber::completeWorkerFrame(unsigned int workerIndex, quint64 sourceCount)
+{
+	if (workerIndex >= _V4L2WorkerManager.workersCount || workerIndex >= _V4L2WorkerManager.workers.size())
+	{
+		Error(_log, "Frame index = {:d}, worker index out of range", sourceCount);
+		return false;
+	}
+
+	// A queued signal may arrive after an HDR change or a full restart.
+	// Never return a stale frame's buffer or clear the new worker's busy flag.
+	if (!_workerFrames.complete(workerIndex, sourceCount))
+		return false;
+
+	const bool active = _V4L2WorkerManager.isActive() && _fileDescriptor >= 0 &&
+		_streamNotifier != nullptr && _streamNotifier->isEnabled();
+	if (active)
+		requeueWorkerBuffer(workerIndex);
+
+	_V4L2WorkerManager.workers[workerIndex]->noBusy();
+	return active;
+}
+
 void V4L2Grabber::newWorkerFrameErrorHandler(unsigned int workerIndex, QString error, quint64 sourceCount)
 {
+	if (!completeWorkerFrame(workerIndex, sourceCount))
+		return;
+
 	frameStat.badFrame++;
 	if (error.indexOf(QString(UNSUPPORTED_DECODER)) == 0)
 	{
 		Error(_log, "Unsupported MJPEG/YUV format. Please contact HyperHDR developers! (info: {:s})", (error));
 	}
-
-	// get next frame
-	if (!(workerIndex < _V4L2WorkerManager.workersCount && workerIndex < _V4L2WorkerManager.workers.size()))
-		Error(_log, "Frame index = {:d}, index out of range", sourceCount);
-
-	else if (_V4L2WorkerManager.isActive() == false ||
-		xioctl(VIDIOC_QBUF, _V4L2WorkerManager.workers[workerIndex]->GetV4L2Buffer()))
-	{
-		Error(_log, "Frame index = {:d}, inactive or critical VIDIOC_QBUF error in v4l2 driver. Buf index = {:d}, worker = {:d}, is_active = {:d}.",
-			sourceCount, _V4L2WorkerManager.workers[workerIndex]->GetV4L2Buffer()->index, workerIndex, _V4L2WorkerManager.isActive());
-	}
-
-	_V4L2WorkerManager.workers[workerIndex]->noBusy();
 }
-
 
 void V4L2Grabber::newWorkerFrameHandler(unsigned int workerIndex, Image<ColorRgb> image, quint64 sourceCount, qint64 _frameBegin)
 {
-	handleNewFrame(workerIndex, image, sourceCount, _frameBegin);
-
-	// get next frame
-	if (!(workerIndex < _V4L2WorkerManager.workersCount && workerIndex < _V4L2WorkerManager.workers.size()))
-		Error(_log, "Frame index = {:d}, index out of range", sourceCount);
-
-	else if (_V4L2WorkerManager.isActive() == false ||
-		xioctl(VIDIOC_QBUF, _V4L2WorkerManager.workers[workerIndex]->GetV4L2Buffer()))
-	{
-		Error(_log, "Frame index = {:d}, inactive or critical VIDIOC_QBUF error in v4l2 driver. Buf index = {:d}, worker = {:d}, is_active = {:d}.",
-			sourceCount, _V4L2WorkerManager.workers[workerIndex]->GetV4L2Buffer()->index, workerIndex, _V4L2WorkerManager.isActive());
-	}
-
-	_V4L2WorkerManager.workers[workerIndex]->noBusy();
+	if (completeWorkerFrame(workerIndex, sourceCount))
+		handleNewFrame(workerIndex, image, sourceCount, _frameBegin);
 }
 
 int V4L2Grabber::xioctl(int request, void* arg)
