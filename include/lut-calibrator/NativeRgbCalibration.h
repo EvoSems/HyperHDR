@@ -9,6 +9,7 @@
 #include <vector>
 #include <limits>
 #include <cstddef>
+#include <string>
 #include <lut-calibrator/NativeRgbRefinement.h>
 
 namespace NativeRgbCalibration {
@@ -27,6 +28,11 @@ struct Model {
     bool naturalAccepted = false, naturalEvaluated = false;
     double v2PerceptualRmse=0,naturalPerceptualRmse=0,v2PerceptualMax=0,naturalPerceptualMax=0;
     double v2NeutralRmse=0,naturalNeutralRmse=0,naturalByteRmse=0,naturalByteMax=0;
+    double naturalSmoothWeight=1.0,naturalNeutralStrength=1.0;
+    double v2DarkRmse=0,naturalDarkRmse=0,v2NearRmse=0,naturalNearRmse=0;
+    double v2WarmRmse=0,naturalWarmRmse=0;
+    std::string naturalReason;
+
 
 };
 inline double clip(double x) { return std::clamp(x,0.0,1.0); }
@@ -80,10 +86,10 @@ inline ByteRGB mapByte(const Model& m, uint8_t r,uint8_t g,uint8_t b) {
 }
 // Fit an affine correction in code space from *measured* RGB to known
 // PQ/BT.2020 values. Reserve every fifth sample for out-of-fit validation.
-inline bool fitAffine(const std::vector<Sample>& samples,bool pq,Model& model) {
+inline bool fitAffine(const std::vector<Sample>& samples,bool pq,Model& model,int innerFold=-1) {
     double a[4][7]{};
     for(std::size_t i=0;i<samples.size();++i) {
-        if(i%5==0) continue;
+        if(i%5==0||int(i%5)==innerFold) continue;
         const auto& s=samples[i]; auto t=pq?expectedPq(s.reference):s.reference;
         double x[4]={s.captured[0],s.captured[1],s.captured[2],1.0};
         for(int row=0;row<4;++row) {
@@ -207,20 +213,22 @@ inline bool fitRefinement(const std::vector<Sample>& samples,Model& model) {
     return true;
 }
 
-// V3 candidate. Preserve the accepted V2 unless the new perceptual/neutral
-// validation passes; the LUT is still the only artifact used while streaming.
-inline bool fitNaturalRefinement(const std::vector<Sample>& samples,Model& model) {
-    model.naturalAccepted=false;model.naturalEvaluated=false;
-    if(!model.refinement || samples.size()!=17u*17u*17u) return false;
+// V3.1: choose correction strengths using only the original training partition.
+// The outer holdout (index % 5 == 0) is consulted once, after selection and refit.
+inline std::shared_ptr<RgbResidualModel> makeNaturalCandidate(
+    const std::vector<Sample>& samples,const Model& model,int innerFold,
+    double smoothWeight,double neutralStrength,bool withNeutral=true) {
     std::vector<RGB> capture,mapped,residual;
-    for(std::size_t i=0;i<samples.size();++i) if(i%5!=0) {
+    const auto training=[&](std::size_t i){return i%5!=0&&int(i%5)!=innerFold;};
+    for(std::size_t i=0;i<samples.size();++i) if(training(i)) {
         const auto& s=samples[i];RGB code{},error{};auto base=mapPq(transform(model,s.captured));
         for(int c=0;c<3;++c){code[c]=s.captured[c]*255;error[c]=s.reference[c]-base[c];}
         capture.push_back(code);mapped.push_back(base);residual.push_back(error);
     }
-    auto candidate=std::make_shared<RgbResidualModel>(std::move(capture),std::move(mapped),std::move(residual),true);
+    auto candidate=std::make_shared<RgbResidualModel>(std::move(capture),std::move(mapped),std::move(residual),smoothWeight,neutralStrength);
+    if(!withNeutral) return candidate;
     std::vector<NeutralAnchor> anchors;
-    for(std::size_t i=0;i<samples.size();++i) if(i%5!=0) {
+    for(std::size_t i=0;i<samples.size();++i) if(training(i)) {
         const auto& s=samples[i];
         if(s.reference[0]!=s.reference[1]||s.reference[1]!=s.reference[2]) continue;
         auto base=mapPq(transform(model,s.captured));
@@ -229,46 +237,125 @@ inline bool fitNaturalRefinement(const std::vector<Sample>& samples,Model& model
         for(int c=0;c<3;++c){code[c]=s.captured[c]*255;error[c]=s.reference[c]-corrected[c];level+=code[c]/3;}
         anchors.push_back({level,code,error});
     }
-    if(!candidate->setNeutralAnchors(std::move(anchors))) return false;
-    double oldPercept=0,newPercept=0,oldMax=0,newMax=0,newSq=0,newByteMax=0;
-    double neutralOld=0,neutralNew=0,darkOld=0,darkNew=0,nearOld=0,nearNew=0;
-    std::size_t n=0,neutralCount=0,darkCount=0,nearCount=0;
-    for(std::size_t i=0;i<samples.size();i+=5) {
+    return candidate->setNeutralAnchors(std::move(anchors))?candidate:nullptr;
+}
+struct NaturalStats {
+    double byteRmse=0,byteMax=0,perceptualRmse=0,perceptualMax=0;
+    double neutral=0,dark=0,near=0,warm=0;
+    std::size_t n=0,neutralCount=0,darkCount=0,nearCount=0,warmCount=0;
+};
+inline NaturalStats measureNatural(const std::vector<Sample>& samples,const Model& model,
+                                  const RgbResidualModel& candidate,int fold) {
+    NaturalStats m;
+    for(std::size_t i=std::size_t(fold);i<samples.size();i+=5) {
         const auto& s=samples[i];auto input=quantize(s.captured);
         auto base=mapPq(transform(model,input));
-        auto old=quantize(model.refinement->correct(input,base)),now=quantize(candidate->correct(input,base));
-        const double oe=perceptualError(old,s.reference),ne=perceptualError(now,s.reference);
-        oldPercept+=oe*oe;newPercept+=ne*ne;oldMax=std::max(oldMax,oe);newMax=std::max(newMax,ne);
+        auto now=quantize(candidate.correct(input,base));
+        const double pe=perceptualError(now,s.reference);
+        m.perceptualRmse+=pe*pe;m.perceptualMax=std::max(m.perceptualMax,pe);
         const auto mm=std::minmax_element(s.reference.begin(),s.reference.end());
+        // Broad warm, moderately saturated midtone proxy; not a skin-tone ground truth.
+        const bool warm=s.reference[0]>s.reference[1]&&s.reference[1]>s.reference[2]&&
+            s.reference[0]>=.25&&s.reference[2]>=.10&&*mm.second-*mm.first<=.55;
         for(int c=0;c<3;++c) {
-            const double a=(old[c]-s.reference[c])*255,b=(now[c]-s.reference[c])*255;
-            newSq+=b*b;newByteMax=std::max(newByteMax,std::abs(b));
-            if(*mm.second==*mm.first){neutralOld+=a*a;neutralNew+=b*b;++neutralCount;}
-            if(*mm.second<.25){darkOld+=a*a;darkNew+=b*b;++darkCount;}
-            if(*mm.second-*mm.first<.15){nearOld+=a*a;nearNew+=b*b;++nearCount;}
+            const double e=(now[c]-s.reference[c])*255;
+            m.byteRmse+=e*e;m.byteMax=std::max(m.byteMax,std::abs(e));
+            if(*mm.second==*mm.first){m.neutral+=e*e;++m.neutralCount;}
+            if(*mm.second<.25){m.dark+=e*e;++m.darkCount;}
+            if(*mm.second-*mm.first<.15){m.near+=e*e;++m.nearCount;}
+            if(warm){m.warm+=e*e;++m.warmCount;}
         }
-        ++n;
+        ++m.n;
     }
-    model.v2PerceptualRmse=std::sqrt(oldPercept/n);model.naturalPerceptualRmse=std::sqrt(newPercept/n);
-    model.v2PerceptualMax=oldMax;model.naturalPerceptualMax=newMax;
-    model.naturalByteRmse=std::sqrt(newSq/(3*n));model.naturalByteMax=newByteMax;
-    if(!neutralCount) return false;
-    model.naturalEvaluated=true;
-    model.v2NeutralRmse=std::sqrt(neutralOld/neutralCount);model.naturalNeutralRmse=std::sqrt(neutralNew/neutralCount);
-    const auto groupOkay=[](double old,double now,std::size_t count){
-        return !count||std::sqrt(now/count)<=std::sqrt(old/count)+.10;
+    const auto rms=[](double e,std::size_t n){return n?std::sqrt(e/n):0.0;};
+    m.byteRmse=rms(m.byteRmse,3*m.n);m.perceptualRmse=rms(m.perceptualRmse,m.n);
+    m.neutral=rms(m.neutral,m.neutralCount);m.dark=rms(m.dark,m.darkCount);
+    m.near=rms(m.near,m.nearCount);m.warm=rms(m.warm,m.warmCount);
+    return m;
+}
+inline std::string naturalRejection(const NaturalStats& old,const NaturalStats& now) {
+    std::string reason;
+    const auto add=[&](const char* s){if(!reason.empty()) reason+=", ";reason+=s;};
+    if(!now.n||!now.neutralCount||!std::isfinite(now.perceptualRmse)) add("insufficient/nonfinite validation");
+    if(now.byteRmse>old.byteRmse+.025) add("byte RMS");
+    if(now.byteMax>old.byteMax+1e-9) add("worst byte error");
+    if(now.perceptualRmse>old.perceptualRmse+.003) add("OKLab RMS");
+    if(now.perceptualMax>old.perceptualMax+1e-9) add("worst OKLab error");
+    if(now.neutral>old.neutral*.90||old.neutral<=1e-9) add("neutral improvement");
+    if(now.darkCount&&now.dark>old.dark+.10) add("shadows");
+    if(now.nearCount&&now.near>old.near+.10) add("near-neutral");
+    if(now.warmCount&&now.warm>old.warm+.10) add("warm midtones");
+    return reason;
+}
+inline bool fitNaturalRefinement(const std::vector<Sample>& samples,Model& model) {
+    model.naturalAccepted=false;model.naturalEvaluated=false;model.naturalReason.clear();
+    if(!model.refinement||samples.size()!=17u*17u*17u) {model.naturalReason="no validated V2";return false;}
+    // Four inner folds partition the original 80% training set. Fit each
+    // affine and residual model without that fold, pool its out-of-fit metrics,
+    // then select one strength pair. The outer 20% stays untouched.
+    struct Choice {double smooth,neutral;NaturalStats stats{};bool valid=true;};
+    std::vector<Choice> choices;
+    for(double smooth:{0.0,.25,.5,.75,1.0}) for(double neutral:{.5,.75,1.0})
+        choices.push_back({smooth,neutral});
+    const auto merge=[](NaturalStats& a,const NaturalStats& b) {
+        const auto pool=[](double x,std::size_t n,double y,std::size_t m) {
+            return n+m?std::sqrt((x*x*n+y*y*m)/(n+m)):0.0;
+        };
+        a.byteRmse=pool(a.byteRmse,a.n,b.byteRmse,b.n);
+        a.perceptualRmse=pool(a.perceptualRmse,a.n,b.perceptualRmse,b.n);
+        a.byteMax=std::max(a.byteMax,b.byteMax);a.perceptualMax=std::max(a.perceptualMax,b.perceptualMax);
+        a.neutral=pool(a.neutral,a.neutralCount,b.neutral,b.neutralCount);
+        a.dark=pool(a.dark,a.darkCount,b.dark,b.darkCount);
+        a.near=pool(a.near,a.nearCount,b.near,b.nearCount);
+        a.warm=pool(a.warm,a.warmCount,b.warm,b.warmCount);
+        a.n+=b.n;a.neutralCount+=b.neutralCount;a.darkCount+=b.darkCount;
+        a.nearCount+=b.nearCount;a.warmCount+=b.warmCount;
     };
-    // Small code-RMS tolerance permits smoother, more neutral colour rather than chasing
-    // the last code value. Also bound perceptual RMS, require lower gray error and
-    // non-increasing worst perceptual and channel errors.
-    if(!std::isfinite(model.naturalPerceptualRmse)||
-       model.naturalByteRmse>model.refinedByteRmse+.025||
-       model.naturalByteMax>model.refinedByteMax+1e-9||
-       model.naturalPerceptualRmse>model.v2PerceptualRmse+.003||
-       model.naturalPerceptualMax>model.v2PerceptualMax+1e-9||
-       model.naturalNeutralRmse>model.v2NeutralRmse*.90||
-       !groupOkay(darkOld,darkNew,darkCount)||!groupOkay(nearOld,nearNew,nearCount)) return false;
+    NaturalStats oldInner;
+    bool foldsValid=true;
+    for(int fold=1;fold<=4;++fold) {
+        Model inner;
+        if(!fitAffine(samples,true,inner,fold)){foldsValid=false;break;}
+        auto baseline=makeNaturalCandidate(samples,inner,fold,0.0,0.0,false);
+        merge(oldInner,measureNatural(samples,inner,*baseline,fold));
+        for(auto& choice:choices) if(choice.valid) {
+            auto candidate=makeNaturalCandidate(samples,inner,fold,choice.smooth,choice.neutral);
+            if(!candidate){choice.valid=false;continue;}
+            merge(choice.stats,measureNatural(samples,inner,*candidate,fold));
+        }
+    }
+    double bestNeutral=std::numeric_limits<double>::infinity(),bestPercept=bestNeutral;
+    double smoothWeight=1.0,neutralStrength=1.0;
+    bool selected=false;
+    if(foldsValid) for(const auto& choice:choices) {
+        const auto& now=choice.stats;
+        if(!choice.valid||!naturalRejection(oldInner,now).empty()) continue;
+        // Perceptual RMS first; in a numerical tie, lower neutral
+        // error wins. Fixed across devices and selected only on inner predictions.
+        if(!selected||now.perceptualRmse<bestPercept-1e-9||
+           (std::abs(now.perceptualRmse-bestPercept)<=1e-9&&now.neutral<bestNeutral-1e-9)) {
+            selected=true;bestNeutral=now.neutral;bestPercept=now.perceptualRmse;
+            smoothWeight=choice.smooth;neutralStrength=choice.neutral;
+        }
+    }
+    // If no inner candidate qualifies, try the pre-existing fixed V3 model once
+    // rather than choosing on the outer holdout. The same strict gate still applies.
+    model.naturalSmoothWeight=smoothWeight;model.naturalNeutralStrength=neutralStrength;
+    auto candidate=makeNaturalCandidate(samples,model,-1,smoothWeight,neutralStrength);
+    if(!candidate) {model.naturalReason="insufficient monotonic neutral ramp";return false;}
+    const auto old=measureNatural(samples,model,*model.refinement,0),now=measureNatural(samples,model,*candidate,0);
+    model.v2PerceptualRmse=old.perceptualRmse;model.naturalPerceptualRmse=now.perceptualRmse;
+    model.v2PerceptualMax=old.perceptualMax;model.naturalPerceptualMax=now.perceptualMax;
+    model.naturalByteRmse=now.byteRmse;model.naturalByteMax=now.byteMax;
+    model.v2NeutralRmse=old.neutral;model.naturalNeutralRmse=now.neutral;
+    model.v2DarkRmse=old.dark;model.naturalDarkRmse=now.dark;
+    model.v2NearRmse=old.near;model.naturalNearRmse=now.near;
+    model.v2WarmRmse=old.warm;model.naturalWarmRmse=now.warm;
+    model.naturalEvaluated=true;
+    model.naturalReason=naturalRejection(old,now);
+    if(!model.naturalReason.empty()) return false;
     model.refinement=std::move(candidate);model.naturalAccepted=true;
+    model.naturalReason=selected?"inner-selected candidate passed outer gate":"fixed V3 candidate passed outer gate";
     return true;
 }
 
