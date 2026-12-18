@@ -134,13 +134,13 @@ class RgbResidualModel {
     RgbSampleIndex _capture, _mapped;
     std::vector<RGB> _residual;
     RGB _minimum, _maximum;
-    bool _smooth;
+    double _smoothWeight, _neutralStrength;
     std::vector<NeutralAnchor> _neutral;
     static double smooth(double x) { x=std::clamp(x,0.0,1.0); return x*x*(3-2*x); }
 public:
-    RgbResidualModel(std::vector<RGB> capture, std::vector<RGB> mapped, std::vector<RGB> residual,bool smoothKernel=false)
+    RgbResidualModel(std::vector<RGB> capture, std::vector<RGB> mapped, std::vector<RGB> residual,double smoothWeight=0.0,double neutralStrength=1.0)
         : _capture(capture), _mapped(std::move(mapped)), _residual(std::move(residual)),
-          _minimum{255,255,255}, _maximum{0,0,0}, _smooth(smoothKernel) {
+          _minimum{255,255,255}, _maximum{0,0,0}, _smoothWeight(std::clamp(smoothWeight,0.0,1.0)), _neutralStrength(std::clamp(neutralStrength,0.0,1.0)) {
         for(const auto& p:capture) for(int c=0;c<3;++c) {
             _minimum[c]=std::min(_minimum[c],p[c]);
             _maximum[c]=std::max(_maximum[c],p[c]);
@@ -169,7 +169,11 @@ public:
         if(distance>=8) return base;
         const double weight=(1-smooth((distance-3)/5))*smooth((hi-0.20)/0.10)*smooth((1-lo)/0.05);
         if(weight<=0) return base;
-        auto correction=_smooth?_mapped.smoothResidual(base,_residual):_mapped.weightedResidual(base,_residual);
+        auto correction=_smoothWeight==1.0?_mapped.smoothResidual(base,_residual):_mapped.weightedResidual(base,_residual);
+        if(_smoothWeight>0.0 && _smoothWeight<1.0) {
+            const auto tapered=_mapped.smoothResidual(base,_residual);
+            for(int c=0;c<3;++c) correction[c]+=_smoothWeight*(tapered[c]-correction[c]);
+        }
         double mean=0;
         for(double& v:correction) {v=std::clamp(v,-Limit,Limit)*weight; mean+=v/3;}
         const double chroma=smooth((hi-lo)/0.10);
@@ -198,7 +202,7 @@ public:
             residual[c]=low->residual[c]+t*(high->residual[c]-low->residual[c]);
         }
         // Three capture-code values is deliberately narrow: do not desaturate near-neutral content.
-        const double weight=edge*(1-smooth(distance/3));
+        const double weight=_neutralStrength*edge*(1-smooth(distance/3));
         if(weight<=0) return out;
         for(int c=0;c<3;++c)
             out[c]=std::clamp(out[c]+weight*residual[c],std::max(0.0,base[c]-Limit),std::min(1.0,base[c]+Limit));
