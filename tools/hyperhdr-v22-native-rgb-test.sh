@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Experimental native RGB24/BGR24 v3 — builds the checked-out fork source.
+# Experimental native RGB24/BGR24 v3.1 — builds the checked-out fork source.
 # Builds in a new source directory; does not install or replace system HyperHDR.
 # Usage: bash hyperhdr-v22-native-rgb-test.sh [--build|--probe|--run]
 set -euo pipefail
 
-BRANCH=experimental/v22-native-rgb24-v3
+BRANCH=experimental/v22-native-rgb24-v3.1
 SCRIPT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-if [[ -f "$SCRIPT_ROOT/include/lut-calibrator/NativeRgbRefinement.h" && -d "$SCRIPT_ROOT/.git" ]] && grep -q fitNaturalRefinement "$SCRIPT_ROOT/include/lut-calibrator/NativeRgbCalibration.h"; then
+if [[ -f "$SCRIPT_ROOT/include/lut-calibrator/NativeRgbRefinement.h" && -d "$SCRIPT_ROOT/.git" ]] && grep -q naturalSmoothWeight "$SCRIPT_ROOT/include/lut-calibrator/NativeRgbCalibration.h"; then
     DEFAULT_SRC="$SCRIPT_ROOT"
 else
-    DEFAULT_SRC="$HOME/HyperHDR-native-rgb24-v3"
+    DEFAULT_SRC="$HOME/HyperHDR-native-rgb24-v3.1"
 fi
 SRC="${HYPERHDR_RGB_SRC:-$DEFAULT_SRC}"
 SERVICE="${HYPERHDR_SERVICE:-hyperhdr@$(id -un)}"
@@ -138,8 +138,8 @@ if [[ ! -e "$SRC" ]]; then
         https://github.com/EvoSems/HyperHDR.git "$SRC"
 fi
 cd "$SRC"
-if [[ ! -f include/lut-calibrator/NativeRgbRefinement.h ]] || ! grep -q fitNaturalRefinement include/lut-calibrator/NativeRgbCalibration.h; then
-    echo "Source checkout does not contain the native RGB v3 refinement."
+if [[ ! -f include/lut-calibrator/NativeRgbRefinement.h ]] || ! grep -q naturalSmoothWeight include/lut-calibrator/NativeRgbCalibration.h; then
+    echo "Source checkout does not contain the native RGB v3.1 refinement."
     exit 1
 fi
 git submodule update --init --recursive
