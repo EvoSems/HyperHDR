@@ -86,3 +86,26 @@ Standalone scanner regression:
 g++ -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude tests/codec_test/native_rgb_tone_mapping_test.cpp -o /tmp/native-rgb-tone-mapping-selftest
 /tmp/native-rgb-tone-mapping-selftest
 ```
+
+## V3.2.3: native RGB live diagnostics
+
+When automatic tone mapping is enabled, the native RGB detector logs a
+summary approximately every two seconds, using the same raw samples it already
+uses for automatic decisions. To monitor manually with **no automatic switching**,
+launch the test process with `HYPERHDR_NATIVE_RGB_DIAGNOSTICS=1` and disable
+automatic tone mapping in the UI. Keep quarter-frame mode enabled. This option
+does not apply a LUT, change thresholds, or modify decoded colors.
+
+Each diagnostic line shows:
+- actual HDR state at the start of sampling and detector state (or monitor-only);
+- last valid frame's Y/U/V maxima, peak maxima across the window, and configured limits;
+- counts of valid frames under/over the limits, blank, short or paused frames;
+- the number of frames exceeding each individual channel threshold;
+- elapsed ON/OFF timers and interruptions of pending transitions.
+
+Last/peak are zero in a window without a valid non-black sample. A brief
+difference between the detector and actual HDR state can occur as a switching
+request is being delivered. The timers and reset counters are informational;
+they do not change automatic behavior. While monitoring manually, compare a
+known SDR source and a known HDR source using the same capture parameters.
+No LUT recalibration is needed.

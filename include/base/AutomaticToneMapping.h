@@ -42,7 +42,9 @@ public:
 	void setConfig(bool enabled, const ToneMappingThresholds& newConfig, int timeInSec, int timeToDisableInMSec);
 	void setToneMapping(bool enabled);
 	void resetDetection();
-	void scanNativeRgb(const uint8_t* data, int size, int width, int height, int stride, bool bgr);
+	void scanNativeRgb(const uint8_t* data, int size, int width, int height, int stride, bool bgr, bool actualHdr);
+	void skipNativeRgb(bool shortFrame, bool actualHdr);
+	bool nativeRgbMonitoring() const { return _enabled || _nativeDiagnosticOnly; }
 
 	void scan_YUYV(int width, uint8_t* currentSource);
 	void scan_Y_UV_8(int width, uint8_t* currentSourceY, uint8_t* currentSourceUV);
@@ -80,6 +82,19 @@ private:
 	ToneMappingThresholds _config, _running;
 	bool _triggered;
 	uint64_t _nativeScanPhase = 0;
+	bool _nativeDiagnosticOnly = false;
+
+	// Capture-thread-only diagnostics. No extra pixel sampling or changes to
+	// the thresholds or timers. Aggregate to keep logging overhead bounded.
+	struct NativeDiagnosticWindow {
+		int64_t startMs = 0;
+		ToneMappingThresholds last{}, peak{};
+		int below = 0, above = 0, blank = 0, shortFrames = 0, paused = 0;
+		int hitY = 0, hitU = 0, hitV = 0;
+		int resetOn = 0, resetOff = 0;
+	} _nativeDiagnostic;
+	void logNativeDiagnostic(bool actualHdr);
+	void countNativeTimerReset(bool resetOn, bool resetOff);
 
 	bool _modeSDR;
 	long _startedTime;

@@ -1226,8 +1226,8 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 	if (size < _frameByteSize && _actualVideoFormat != PixelFormat::MJPEG)
 	{
 		Error(_log, "Frame too small: {:d} != {:d}", size, _frameByteSize);
-		if (nativeRgb)
-			_automaticToneMapping.resetDetection();
+		if (nativeRgb && _automaticToneMapping.nativeRgbMonitoring())
+			_automaticToneMapping.skipNativeRgb(true, _hdrToneMappingEnabled != 0);
 	}
 	else
 	{
@@ -1236,14 +1236,14 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 			// Inspect native source pixels on the capture thread, before any LUT
 			// or worker dispatch. Full-size LUT calibration must remain manual.
 			// Native workers never share the mutable detector state.
-			if (nativeRgb && _automaticToneMapping.prepare())
+			if (nativeRgb && _automaticToneMapping.nativeRgbMonitoring())
 			{
 				if (_qframe && !isCalibrating())
 					_automaticToneMapping.scanNativeRgb(static_cast<const uint8_t*>(frameImageBuffer),
 						size, _actualWidth, _actualHeight, _lineLength,
-						_actualVideoFormat == PixelFormat::BGR24);
+						_actualVideoFormat == PixelFormat::BGR24, _hdrToneMappingEnabled != 0);
 				else
-					_automaticToneMapping.resetDetection();
+					_automaticToneMapping.skipNativeRgb(false, _hdrToneMappingEnabled != 0);
 			}
 
 			// stats

@@ -34,6 +34,10 @@
 #include <utils/Logger.h>
 #include <utils/NativeRgbToneMapping.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
 #define DEFAULT_GRACEFUL_TIMEOUT 10
 
 AutomaticToneMapping::AutomaticToneMapping() :
@@ -48,6 +52,8 @@ AutomaticToneMapping::AutomaticToneMapping() :
 	_endingTime(0),
 	_log("AUTOTONEMAPPING")
 {
+	const char* diagnostic = std::getenv("HYPERHDR_NATIVE_RGB_DIAGNOSTICS");
+	_nativeDiagnosticOnly = diagnostic != nullptr && std::strcmp(diagnostic, "1") == 0;
 }
 
 AutomaticToneMapping* AutomaticToneMapping::prepare()
@@ -71,24 +77,101 @@ void AutomaticToneMapping::resetDetection()
 }
 
 void AutomaticToneMapping::scanNativeRgb(const uint8_t* data, int size, int width, int height,
-	int stride, bool bgr)
+	int stride, bool bgr, bool actualHdr)
 {
-	if (!_enabled)
+	if (!nativeRgbMonitoring())
 		return;
 
 	const auto sample = NativeRgbToneMapping::scan(data, size, width, height, stride, bgr, _nativeScanPhase++);
 	if (!sample.hasSignal)
 	{
+		++_nativeDiagnostic.blank;
+		countNativeTimerReset(true, true);
 		resetDetection();
+		logNativeDiagnostic(actualHdr);
 		return;
 	}
 
+	const bool yExceeded = sample.maximum.y > _config.y;
+	const bool uExceeded = sample.maximum.u > _config.u;
+	const bool vExceeded = sample.maximum.v > _config.v;
+	const bool exceeded = yExceeded || uExceeded || vExceeded;
+	auto& d = _nativeDiagnostic;
+	d.last = {sample.maximum.y, sample.maximum.u, sample.maximum.v};
+	d.peak.y = std::max(d.peak.y, d.last.y);
+	d.peak.u = std::max(d.peak.u, d.last.u);
+	d.peak.v = std::max(d.peak.v, d.last.v);
+	d.hitY += yExceeded;
+	d.hitU += uExceeded;
+	d.hitV += vExceeded;
+	d.above += exceeded;
+	d.below += !exceeded;
+	countNativeTimerReset(exceeded, !exceeded);
+
 	// Use the existing thresholds and hysteresis on the raw source codes.
 	// This is a scene heuristic, not HDMI HDR metadata.
-	checkY(sample.maximum.y);
-	checkU(sample.maximum.u);
-	checkV(sample.maximum.v);
-	finilize();
+	if (_enabled)
+	{
+		checkY(sample.maximum.y);
+		checkU(sample.maximum.u);
+		checkV(sample.maximum.v);
+		finilize();
+	}
+	logNativeDiagnostic(actualHdr);
+}
+
+void AutomaticToneMapping::countNativeTimerReset(bool resetOn, bool resetOff)
+{
+	if (!_enabled)
+		return;
+	if (resetOn && _modeSDR && _startedTime != 0)
+		++_nativeDiagnostic.resetOn;
+	if (resetOff && !_modeSDR && _endingTime != 0)
+		++_nativeDiagnostic.resetOff;
+}
+
+void AutomaticToneMapping::skipNativeRgb(bool shortFrame, bool actualHdr)
+{
+	if (!nativeRgbMonitoring())
+		return;
+
+	if (shortFrame)
+		++_nativeDiagnostic.shortFrames;
+	else
+		++_nativeDiagnostic.paused;
+	countNativeTimerReset(true, true);
+	resetDetection();
+	logNativeDiagnostic(actualHdr);
+}
+
+void AutomaticToneMapping::logNativeDiagnostic(bool actualHdr)
+{
+	auto& d = _nativeDiagnostic;
+	const int64_t now = InternalClock::now();
+	if (d.startMs == 0 || d.startMs > now)
+		d.startMs = now;
+	if (now - d.startMs < 2000)
+		return;
+
+	const int64_t onElapsed = (_modeSDR && _startedTime > 0)
+		? std::clamp<int64_t>(now / 1000 - _startedTime, 0, _timeInSec) : 0;
+	const int64_t offElapsed = (!_modeSDR && _endingTime > 0)
+		? std::clamp<int64_t>(now - _endingTime, 0, _timeToDisableInMSec) : 0;
+
+	// A frame which itself triggers switching can show different actual and
+	// detector states until the requested component change has been delivered.
+	Info(_log, "Native RGB diagnostic: HDR at sample={:s}, detector={:s}; "
+		"last Y/U/V={:d}/{:d}/{:d}, peak={:d}/{:d}/{:d}, limits={:d}/{:d}/{:d}; "
+		"frames under={:d}, over={:d}, blank={:d}, short={:d}, paused={:d}; "
+		"hits Y/U/V={:d}/{:d}/{:d}; ON={:d}/{:d}s OFF={:d}/{:d}ms; resets ON/OFF={:d}/{:d}",
+		actualHdr ? "ON" : "OFF", !_enabled ? "monitor-only" : (_modeSDR ? "SDR" : "HDR"),
+		d.last.y, d.last.u, d.last.v, d.peak.y, d.peak.u, d.peak.v,
+		_config.y, _config.u, _config.v,
+		d.below, d.above, d.blank, d.shortFrames, d.paused,
+		d.hitY, d.hitU, d.hitV, onElapsed, _timeInSec, offElapsed,
+		_timeToDisableInMSec, d.resetOn, d.resetOff);
+	d = {};
+	d.startMs = now;
 }
 
 void AutomaticToneMapping::scan_YUYV(int width, uint8_t* currentSourceY)
@@ -239,6 +322,7 @@ void AutomaticToneMapping::setConfig(bool enabled, const ToneMappingThresholds& 
 	_config = newConfig;
 	_timeInSec = timeInSec;
 	_timeToDisableInMSec = timeToDisableInMSec;
+	_nativeDiagnostic = {};
 	resetDetection();
 	Info(_log, "Enabled: {:s}, time to enable: {:d}s, time to disable: {:d}ms, thresholds: {{ {:d}, {:d}, {:d}}}", (enabled) ? "yes" : "no", _timeInSec, _timeToDisableInMSec, _config.y, _config.u, _config.v);
 }
