@@ -19,6 +19,87 @@ constexpr double ReferenceWhiteNits = 200.0;
 constexpr std::size_t PlaneBytes = 256u*256u*3u;
 constexpr std::size_t LutBytes = 256u*PlaneBytes;
 struct Sample { RGB captured; RGB reference; }; // normalized RGB bytes, reference sRGB
+// V3.2 is a bounded post-refinement on the already validated model.
+struct V32Anchor { double level; RGB code; double target; };
+struct V32Primary { RGB code, reference; };
+struct V32Correction {
+    std::vector<V32Anchor> neutral;
+    std::vector<V32Primary> primaries;
+    double boundaryStrength=0, primaryStrength=0;
+    std::shared_ptr<RgbSampleIndex> captureIndex;
+    RGB minimum{255,255,255},maximum{0,0,0};
+    std::shared_ptr<RgbSampleIndex> boundaryIndex;
+    std::vector<RGB> boundaryResidual;
+    static double smooth(double x) { x=std::clamp(x,0.,1.);return x*x*(3-2*x); }
+    RGB correct(const RGB& input,const RGB& affine,RGB out) const {
+        constexpr double limit=16./255.;
+        const RGB code{input[0]*255,input[1]*255,input[2]*255};
+        const auto minmax=std::minmax_element(out.begin(),out.end());
+        const double lo=*minmax.first,hi=*minmax.second;
+        const double middle=out[0]+out[1]+out[2]-lo-hi;
+        // Boundary residual is a mixed-colour correction. Keep primary ramps
+        // isolated so it cannot introduce a secondary-channel cast.
+        const double mixed=smooth((middle-.12)/.22);
+        // Outside measured capture support the previous calibrated model is untouched.
+        if(!captureIndex) return out;
+        for(int c=0;c<3;++c) if(code[c]<=minimum[c]-8||code[c]>=maximum[c]+8) return out;
+        const double support=captureIndex->nearestDistance(code,8.);
+        if(support>=8.) return out;
+        const double confidence=1-smooth((support-3.)/5.);
+        // Learn a second, smoothly tapered residual only near the high-saturation
+        // gamut boundary. Do not apply a global low-channel subtraction.
+        if(hi>.45 && hi-lo>.45 && lo<.20 && boundaryStrength>0 && boundaryIndex) {
+            const double w=mixed*confidence*boundaryStrength*smooth((hi-.45)/.25)*smooth((hi-lo-.45)/.20)*smooth((.20-lo)/.12);
+            const auto residual=boundaryIndex->smoothResidual(out,boundaryResidual);
+            for(int c=0;c<3;++c) {
+                out[c]+=w*std::clamp(residual[c],-8./255.,8./255.);
+                // A tiny taper at the boundary reduces the residual black floor,
+                // without hard clipping colours or flattening the RGB cube.
+                out[c]-=mixed*confidence*boundaryStrength/255.*smooth((hi-.70)/.20)
+                    *smooth((hi-lo-.65)/.20)*smooth((.22-out[c])/.13);
+            }
+        }
+        // Narrow correction around measured pure-primary axes: adjust only the
+        // inactive channels, not brightness, and avoid changing nearby hues.
+        if(primaryStrength>0 && hi>.20 && hi-lo>.30 && lo<.12) {
+            RGB total{};double sum=0;
+            for(const auto& a:primaries) {
+                double d2=0;for(int c=0;c<3;++c){double d=code[c]-a.code[c];d2+=d*d;}
+                if(d2>=9) continue;
+                double w=1-smooth(std::sqrt(d2)/3.);
+                sum+=w;for(int c=0;c<3;++c) if(a.reference[c]==0) total[c]-=w*out[c];
+            }
+            const double w=confidence*primaryStrength*smooth((hi-.20)/.10);
+            for(int c=0;c<3;++c) out[c]+=w*total[c]/std::max(1.,sum);
+        }
+        // Fit neutral luminance from the monotone measured gray ramp, blended with
+        // the already validated luminance to limit brightness changes. At the
+        // supported measured axis all channels are identical; fade within 1.25 codes.
+        if(!neutral.empty()) {
+            const double level=(code[0]+code[1]+code[2])/3.;
+            if(level>=neutral.front().level && level<=neutral.back().level) {
+                auto upper=std::lower_bound(neutral.begin(),neutral.end(),level,
+                    [](const V32Anchor& a,double v){return a.level<v;});
+                if(upper==neutral.end()) --upper;
+                auto lower=upper==neutral.begin()?upper:upper-1;
+                const double t=upper==lower?0:(level-lower->level)/(upper->level-lower->level);
+                double distance=0;
+                for(int c=0;c<3;++c) distance=std::max(distance,std::abs(code[c]-(lower->code[c]+t*(upper->code[c]-lower->code[c]))));
+                double w=1-smooth(distance/1.25);
+                const double predicted=lower->target+t*(upper->target-lower->target);
+                const double mean=(out[0]+out[1]+out[2])/3;
+                const double target=.35*predicted+.65*mean;
+                // A shared feasible target preserves equal channels without exceeding
+                // the existing +/-16-code affine envelope.
+                const double low=std::max(0.,*std::max_element(affine.begin(),affine.end())-limit);
+                const double high=std::min(1.,*std::min_element(affine.begin(),affine.end())+limit);
+                if(low<=high) for(double& v:out) v+=w*(std::clamp(target,low,high)-v);
+            }
+        }
+        for(int c=0;c<3;++c) out[c]=std::clamp(out[c],std::max(0.,affine[c]-limit),std::min(1.,affine[c]+limit));
+        return out;
+    }
+};
 struct Model {
     std::array<std::array<double,4>,3> affine{};
     double pqRmse = 0, pqMax = 0, sdrRmse = 0;
@@ -32,6 +113,14 @@ struct Model {
     double v2DarkRmse=0,naturalDarkRmse=0,v2NearRmse=0,naturalNearRmse=0;
     double v2WarmRmse=0,naturalWarmRmse=0;
     std::string naturalReason;
+    std::shared_ptr<const V32Correction> v32;
+    std::string v32Reason;
+    bool v32Evaluated=false;
+    double v32OldRms=0,v32Rms=0,v32OldMax=0,v32Max=0;
+    double v32OldNeutral=0,v32Neutral=0,v32OldLab=0,v32Lab=0,v32OldLabMax=0,v32LabMax=0;
+    double v32OldBoundary=0,v32Boundary=0,v32OldPrimary=0,v32Primary=0;
+    double v32OldDark=0,v32Dark=0,v32OldNear=0,v32Near=0,v32OldWarm=0,v32Warm=0;
+    double v32BoundaryStrength=0,v32PrimaryStrength=0;
 
 
 };
@@ -81,7 +170,9 @@ inline RGB mapPq(RGB p) {
 inline ByteRGB mapByte(const Model& m, uint8_t r,uint8_t g,uint8_t b) {
     RGB input{r/255.0,g/255.0,b/255.0};
     auto rgb=mapPq(transform(m,input));
+    const auto affine=rgb;
     if(m.refinement) rgb=m.refinement->correct(input,rgb);
+    if(m.v32) rgb=m.v32->correct(input,affine,rgb);
     return {uint8_t(std::lround(rgb[0]*255)),uint8_t(std::lround(rgb[1]*255)),uint8_t(std::lround(rgb[2]*255))};
 }
 // Fit an affine correction in code space from *measured* RGB to known
@@ -359,6 +450,134 @@ inline bool fitNaturalRefinement(const std::vector<Sample>& samples,Model& model
     return true;
 }
 
+// Train only on non-held-out labels. Zero-primary and neutral constraints are
+// derived from real reference labels, never assumed from raw capture saturation.
+inline std::shared_ptr<V32Correction> makeV32(const std::vector<Sample>& samples,const Model& base,int fold,double boundary,double primary) {
+    auto out=std::make_shared<V32Correction>();
+    out->boundaryStrength=boundary;out->primaryStrength=primary;
+    std::vector<RGB> points,captures;
+    for(std::size_t i=0;i<samples.size();++i) if(i%5!=0&&int(i%5)!=fold) {
+        const auto& a=samples[i];RGB code{a.captured[0]*255,a.captured[1]*255,a.captured[2]*255};
+        captures.push_back(code);
+        for(int c=0;c<3;++c) {out->minimum[c]=std::min(out->minimum[c],code[c]);out->maximum[c]=std::max(out->maximum[c],code[c]);}
+        if(a.reference[0]==a.reference[1]&&a.reference[1]==a.reference[2]) {
+            const double level=(code[0]+code[1]+code[2])/3;
+            if(!out->neutral.empty()&&level<=out->neutral.back().level+.01) return nullptr;
+            out->neutral.push_back({level,code,a.reference[0]});
+        }
+        if(std::count(a.reference.begin(),a.reference.end(),0.)==2) out->primaries.push_back({code,a.reference});
+        const auto raw=mapPq(transform(base,a.captured));
+        const auto rendered=base.refinement->correct(a.captured,raw);
+        const auto mm=std::minmax_element(rendered.begin(),rendered.end());
+        if(*mm.second>.40&&*mm.second-*mm.first>.35&&*mm.first<.30) {
+            points.push_back(rendered);
+            out->boundaryResidual.push_back({a.reference[0]-rendered[0],a.reference[1]-rendered[1],a.reference[2]-rendered[2]});
+        }
+    }
+    out->captureIndex=std::make_shared<RgbSampleIndex>(std::move(captures));
+    if(!points.empty()) out->boundaryIndex=std::make_shared<RgbSampleIndex>(std::move(points));
+    return out->neutral.size()>=8?out:nullptr;
+}
+struct V32Stats {
+    double sq=0,max=0,labSq=0,labMax=0,neutralSq=0,primarySq=0,boundarySq=0,darkSq=0,nearSq=0,warmSq=0;
+    std::size_t n=0,neutrals=0,primaries=0,boundaries=0,darks=0,nears=0,warms=0;
+    static double rms(double sq,std::size_t n){return n?std::sqrt(sq/n):0;}
+    void add(const Sample& s,const RGB& now) {
+        const auto mm=std::minmax_element(s.reference.begin(),s.reference.end());
+        const bool neutral=*mm.first==*mm.second, primary=std::count(s.reference.begin(),s.reference.end(),0.)==2;
+        const bool dark=*mm.second<.25,near=*mm.second-*mm.first<.15;
+        const bool warm=s.reference[0]>s.reference[1]&&s.reference[1]>s.reference[2]&&s.reference[0]>=.25&&s.reference[2]>=.10&&*mm.second-*mm.first<=.55;
+        const double lab=perceptualError(now,s.reference);labSq+=lab*lab;labMax=std::max(labMax,lab);++n;
+        for(int c=0;c<3;++c) {
+            const double e=(now[c]-s.reference[c])*255,ee=e*e;sq+=ee;max=std::max(max,std::abs(e));
+            if(neutral){neutralSq+=ee;++neutrals;}
+            if(primary){primarySq+=ee;++primaries;}
+            if(s.reference[c]==0&&*mm.second>=.5){boundarySq+=ee;++boundaries;}
+            if(dark){darkSq+=ee;++darks;}
+            if(near){nearSq+=ee;++nears;}
+            if(warm){warmSq+=ee;++warms;}
+        }
+    }
+    double byteRms()const{return rms(sq,n*3);}
+    double labRms()const{return rms(labSq,n);}
+    double neutral()const{return rms(neutralSq,neutrals);}
+    double primary()const{return rms(primarySq,primaries);}
+    double boundary()const{return rms(boundarySq,boundaries);}
+    double dark()const{return rms(darkSq,darks);}
+    double near()const{return rms(nearSq,nears);}
+    double warm()const{return rms(warmSq,warms);}
+};
+inline std::string v32Rejection(const V32Stats& old,const V32Stats& now) {
+    std::string why;
+    const auto check=[&](bool fail,const char* name){if(fail){if(!why.empty())why+=", ";why+=name;}};
+    check(!now.n||!now.neutrals||!now.primaries||!now.boundaries||!std::isfinite(now.labRms()),"insufficient validation");
+    check(now.byteRms()>old.byteRms()+.025,"byte RMS");
+    check(now.max>old.max+1e-9,"worst byte");
+    check(now.labRms()>old.labRms()+.003,"OKLab RMS");
+    check(now.labMax>old.labMax+1e-9,"worst OKLab");
+    check(now.neutral()>old.neutral()+1e-9,"neutral");
+    check(now.primary()>old.primary()+.10,"primary");
+    check(now.boundary()>old.boundary()+1e-9,"boundary");
+    check(now.dark()>old.dark()+.10,"shadows");
+    check(now.near()>old.near()+.10,"near-neutral");
+    check(now.warm()>old.warm()+.10,"warm");
+    return why;
+}
+inline void measureV32(const std::vector<Sample>& samples,const Model& baseline,const V32Correction* candidate,int fold,V32Stats& stats) {
+    for(std::size_t i=std::size_t(fold);i<samples.size();i+=5) {
+        const auto& s=samples[i];auto input=quantize(s.captured),base=mapPq(transform(baseline,input));
+        auto now=baseline.refinement->correct(input,base);
+        if(candidate) now=candidate->correct(input,base,now);
+        stats.add(s,quantize(now));
+    }
+}
+inline bool fitV32(const std::vector<Sample>& samples,Model& model) {
+    model.v32.reset();model.v32Evaluated=false;model.v32Reason.clear();
+    if(!model.refinement||samples.size()!=17u*17u*17u){model.v32Reason="no validated residual model";return false;}
+    struct Choice { double boundary,primary; V32Stats stats{};bool valid=true; };
+    std::vector<Choice> choices;
+    for(double boundary:{0.,.25,.5,.75,1.}) for(double primary:{0.,.25,.5}) choices.push_back({boundary,primary});
+    V32Stats innerOld;
+    const double smooth=model.naturalAccepted?model.naturalSmoothWeight:0.;
+    const double neutral=model.naturalAccepted?model.naturalNeutralStrength:0.;
+    for(int fold=1;fold<=4;++fold) {
+        Model inner;
+        if(!fitAffine(samples,true,inner,fold)){model.v32Reason="inner affine fit failed";return false;}
+        inner.refinement=makeNaturalCandidate(samples,inner,fold,smooth,neutral,model.naturalAccepted);
+        if(!inner.refinement){model.v32Reason="inner neutral fit failed";return false;}
+        measureV32(samples,inner,nullptr,fold,innerOld);
+        auto candidate=makeV32(samples,inner,fold,0,0);
+        if(!candidate){model.v32Reason="invalid inner neutral anchors";return false;}
+        for(auto& choice:choices) {
+            candidate->boundaryStrength=choice.boundary;candidate->primaryStrength=choice.primary;
+            measureV32(samples,inner,candidate.get(),fold,choice.stats);
+        }
+    }
+    const Choice* best=nullptr;
+    for(const auto& choice:choices) {
+        if(!choice.valid||!v32Rejection(innerOld,choice.stats).empty()) continue;
+        if(!best||choice.stats.max<best->stats.max-1e-9||
+           (std::abs(choice.stats.max-best->stats.max)<=1e-9&&
+            (choice.stats.boundary()<best->stats.boundary()-1e-9||
+             (std::abs(choice.stats.boundary()-best->stats.boundary())<=1e-9&&choice.stats.labRms()<best->stats.labRms())))) best=&choice;
+    }
+    if(!best){model.v32Reason="no inner candidate met all guardrails";return false;}
+    auto candidate=makeV32(samples,model,-1,best->boundary,best->primary);
+    if(!candidate){model.v32Reason="neutral ramp invalid";return false;}
+    model.v32BoundaryStrength=best->boundary;model.v32PrimaryStrength=best->primary;
+    V32Stats old,now;
+    measureV32(samples,model,nullptr,0,old);measureV32(samples,model,candidate.get(),0,now);
+    model.v32Evaluated=true;
+    model.v32OldRms=old.byteRms();model.v32Rms=now.byteRms();model.v32OldMax=old.max;model.v32Max=now.max;
+    model.v32OldNeutral=old.neutral();model.v32Neutral=now.neutral();model.v32OldLab=old.labRms();model.v32Lab=now.labRms();
+    model.v32OldLabMax=old.labMax;model.v32LabMax=now.labMax;
+    model.v32OldBoundary=old.boundary();model.v32Boundary=now.boundary();model.v32OldPrimary=old.primary();model.v32Primary=now.primary();
+    model.v32OldDark=old.dark();model.v32Dark=now.dark();model.v32OldNear=old.near();model.v32Near=now.near();model.v32OldWarm=old.warm();model.v32Warm=now.warm();
+    model.v32Reason=v32Rejection(old,now);
+    if(!model.v32Reason.empty()) return false;
+    model.v32=std::move(candidate);model.v32Reason="inner-selected V3.2 passed outer validation";return true;
+}
+
 inline void fillPlane(const Model& model,uint8_t b,uint8_t* dest) {
     // R fastest, then G, then B, packed RGB output matches HyperHDR LUT_INDEX.
     for(int g=0;g<256;++g) for(int r=0;r<256;++r) {
@@ -368,3 +587,4 @@ inline void fillPlane(const Model& model,uint8_t b,uint8_t* dest) {
     }
 }
 }
+

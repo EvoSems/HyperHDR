@@ -1721,6 +1721,20 @@ void LutCalibrator::calibrateNativeRgb()
 				}
 				else
 					Info(_log, "Native RGB V3.1 adaptive refinement skipped: {}; using validated V2", model.naturalReason.c_str());
+				const bool v32 = fitV32(samples, model);
+				Info(_log, "Native RGB V3.2 refinement {}: boundary {:.2f}, primary {:.2f}; {}",
+					v32 ? "accepted" : "rejected (keeping prior validated model)",
+					model.v32BoundaryStrength, model.v32PrimaryStrength, model.v32Reason.c_str());
+				if (model.v32Evaluated)
+				{
+					Info(_log, "Native RGB V3.2 byte RMS {:.3f} -> {:.3f}/255; max {:.3f} -> {:.3f}; neutral {:.3f} -> {:.3f}/255",
+						model.v32OldRms, model.v32Rms, model.v32OldMax, model.v32Max, model.v32OldNeutral, model.v32Neutral);
+					Info(_log, "Native RGB V3.2 OKLab x100 RMS {:.6f} -> {:.6f}; max {:.6f} -> {:.6f}",
+						model.v32OldLab, model.v32Lab, model.v32OldLabMax, model.v32LabMax);
+					Info(_log, "Native RGB V3.2 protected byte RMS: primary {:.3f} -> {:.3f}; boundary {:.3f} -> {:.3f}; dark {:.3f} -> {:.3f}; near-neutral {:.3f} -> {:.3f}; warm {:.3f} -> {:.3f}",
+						model.v32OldPrimary, model.v32Primary, model.v32OldBoundary, model.v32Boundary, model.v32OldDark, model.v32Dark,
+						model.v32OldNear, model.v32Near, model.v32OldWarm, model.v32Warm);
+				}
 			}
 
 		}
@@ -1989,3 +2003,4 @@ void DefaultLutCreatorWorker::run()
 		Info(log, "The default LUT has been created: {:s}/lut_lin_tables.3d", (path));
 	}
 }
+

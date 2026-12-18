@@ -56,6 +56,16 @@ static int replay(const char* csv,const char* output) {
             <<", near "<<m.v2NearRmse<<" -> "<<m.naturalNearRmse
             <<", warm "<<m.v2WarmRmse<<" -> "<<m.naturalWarmRmse<<std::endl;
     }
+    if(refined) {
+        const bool v32=fitV32(samples,m);
+        std::cout<<"V3.2 "<<(v32?"accepted":"fallback")<<": "<<m.v32Reason
+            <<"; strengths "<<m.v32BoundaryStrength<<", "<<m.v32PrimaryStrength<<std::endl;
+        if(m.v32Evaluated) std::cout<<"V3.2 byte "<<m.v32OldRms<<" -> "<<m.v32Rms<<" max "<<m.v32OldMax<<" -> "<<m.v32Max
+            <<"; neutral "<<m.v32OldNeutral<<" -> "<<m.v32Neutral<<"; OKLab "<<m.v32OldLab<<" -> "<<m.v32Lab
+            <<" max "<<m.v32OldLabMax<<" -> "<<m.v32LabMax<<"\nprimary "<<m.v32OldPrimary<<" -> "<<m.v32Primary
+            <<"; boundary "<<m.v32OldBoundary<<" -> "<<m.v32Boundary<<"\ndark "<<m.v32OldDark<<" -> "<<m.v32Dark
+            <<"; near "<<m.v32OldNear<<" -> "<<m.v32Near<<"; warm "<<m.v32OldWarm<<" -> "<<m.v32Warm<<std::endl;
+    }
     if(output) {
         std::ofstream o(output,std::ios::binary);std::vector<uint8_t> plane(PlaneBytes);
         for(int b=0;b<256;++b) {fillPlane(m,uint8_t(b),plane.data());o.write(reinterpret_cast<const char*>(plane.data()),plane.size());}
@@ -154,13 +164,39 @@ int main(int argc,char** argv) {
         for(int c=0;c<3;++c) assert(std::abs(int(old[c])-int(now[c]))<=16);
         if(r>=200||g>=200||b>=200) assert(old==now);
     }
+    // V3.2 must preserve the validated model on failure and must not select
+    // strengths using held-out labels. Its corrections are bounded and local.
+    Model v32Model=m, v32Perturbed=m;
+    const bool v32Accepted=fitV32(samples,v32Model);
+    if(v32Accepted) {
+        assert(v32Model.v32&&v32Model.v32Evaluated);
+        assert(v32Model.v32Max<=v32Model.v32OldMax+1e-9);
+        assert(v32Model.v32LabMax<=v32Model.v32OldLabMax+1e-9);
+    } else assert(!v32Model.v32);
+    fitV32(perturbed,v32Perturbed);
+    assert(v32Model.v32BoundaryStrength==v32Perturbed.v32BoundaryStrength);
+    assert(v32Model.v32PrimaryStrength==v32Perturbed.v32PrimaryStrength);
+    // Explicitly test the correction model even if the synthetic data fails its acceptance gate.
+    const auto candidate=makeV32(samples,m,-1,1.,.25);
+    assert(candidate);
+    Model forced=m; forced.v32=candidate;
+    for(int b: {0,16,80,140,200,255}) for(int g: {0,48,100,160,255}) for(int r: {0,40,90,140,250}) {
+        const auto base=mapByte(affine,r,g,b),previous=mapByte(m,r,g,b),now=mapByte(forced,r,g,b);
+        for(int c=0;c<3;++c) assert(std::abs(int(base[c])-int(now[c]))<=16);
+        if(r>=200||g>=200||b>=200) assert(previous==now);
+    }
+    V32Stats v32Old{},v32Now{};
+    v32Old.n=v32Now.n=1;v32Old.neutrals=v32Now.neutrals=3;v32Old.primaries=v32Now.primaries=3;
+    v32Old.boundaries=v32Now.boundaries=1;v32Old.max=10;v32Now.max=11;
+    assert(v32Rejection(v32Old,v32Now).find("worst byte")!=std::string::npos);
     std::vector<uint8_t> lut(LutBytes);
     // Exercise complete LUT generation and verify byte order and boundaries.
-    for(int b=0;b<256;++b) fillPlane(m,uint8_t(b),lut.data()+std::size_t(b)*PlaneBytes);
+    for(int b=0;b<256;++b) fillPlane(forced,uint8_t(b),lut.data()+std::size_t(b)*PlaneBytes);
     for(int b: {0,16,140,255}) for(int g: {0,21,170,255}) for(int r: {0,40,190,255}) {
-        auto result=mapByte(m,uint8_t(r),uint8_t(g),uint8_t(b));
+        auto result=mapByte(forced,uint8_t(r),uint8_t(g),uint8_t(b));
         std::size_t i=(std::size_t(r)|(std::size_t(g)<<8)|(std::size_t(b)<<16))*3;
         for(int c=0;c<3;++c) assert(lut[i+c]==result[c]);
     }
-    std::cout<<"PASS: HDR10 validation, V2/V3.1 acceptance/fallback, outer holdout isolation, neutral and perceptual validation, bounded correction and full 48 MiB LUT indexing"<<std::endl;
+    std::cout<<"PASS: HDR10 validation, V2/V3.1/V3.2 acceptance/fallback, outer holdout isolation, neutral and perceptual validation, bounded correction and full 48 MiB LUT indexing"<<std::endl;
 }
+
