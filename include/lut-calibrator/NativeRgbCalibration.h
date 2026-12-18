@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+// Experimental native 8-bit RGB HDR10 calibration for HyperHDR's 17^3
+// reference board. No Qt or YUV conversion dependency.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include <limits>
+#include <cstddef>
+
+namespace NativeRgbCalibration {
+using RGB = std::array<double,3>;
+using ByteRGB = std::array<uint8_t,3>;
+constexpr double ReferenceWhiteNits = 200.0;
+constexpr std::size_t PlaneBytes = 256u*256u*3u;
+constexpr std::size_t LutBytes = 256u*PlaneBytes;
+struct Sample { RGB captured; RGB reference; }; // normalized RGB bytes, reference sRGB
+struct Model {
+    std::array<std::array<double,4>,3> affine{};
+    double pqRmse = 0, pqMax = 0, sdrRmse = 0;
+    double rgbRmse = 0, rgbMax = 0, baselineRgbRmse = 0;
+};
+inline double clip(double x) { return std::clamp(x,0.0,1.0); }
+inline double srgbDecode(double x) { x=clip(x); return x<=0.04045 ? x/12.92 : std::pow((x+0.055)/1.055,2.4); }
+inline double srgbEncode(double x) { x=clip(x); return x<=0.0031308 ? 12.92*x : 1.055*std::pow(x,1.0/2.4)-0.055; }
+inline double pqEncode(double nits) {
+    constexpr double m1=2610.0/16384,m2=2523.0/32,c1=3424.0/4096,c2=2413.0/128,c3=2392.0/128;
+    double t=std::pow(clip(nits/10000.0),m1);
+    return std::pow((c1+c2*t)/(1+c3*t),m2);
+}
+inline double pqDecode(double x) {
+    constexpr double m1=2610.0/16384,m2=2523.0/32,c1=3424.0/4096,c2=2413.0/128,c3=2392.0/128;
+    double t=std::pow(clip(x),1/m2);
+    return 10000.0*std::pow(std::max(t-c1,0.0)/(c2-c3*t),1/m1);
+}
+// BT.709/sRGB and BT.2020 linear RGB, both D65.
+inline RGB to2020(const RGB& v) {
+    return {0.627404*v[0]+0.329283*v[1]+0.043313*v[2],
+            0.069097*v[0]+0.919540*v[1]+0.011363*v[2],
+            0.016391*v[0]+0.088013*v[1]+0.895596*v[2]};
+}
+inline RGB to709(const RGB& v) {
+    return {1.660491*v[0]-0.587641*v[1]-0.072850*v[2],
+            -0.124550*v[0]+1.132900*v[1]-0.008350*v[2],
+            -0.018151*v[0]-0.100579*v[1]+1.118730*v[2]};
+}
+inline RGB expectedPq(const RGB& reference) {
+    auto v=to2020({srgbDecode(reference[0]),srgbDecode(reference[1]),srgbDecode(reference[2])});
+    for(auto& c:v) c=pqEncode(c*ReferenceWhiteNits);
+    return v;
+}
+inline RGB transform(const Model& m, const RGB& x) {
+    RGB out{};
+    for (int c=0;c<3;++c) out[c]=m.affine[c][0]*x[0]+m.affine[c][1]*x[1]+m.affine[c][2]*x[2]+m.affine[c][3];
+    return out;
+}
+inline RGB mapPq(RGB p) {
+    for(auto& x:p) x=pqDecode(x)/ReferenceWhiteNits;
+    auto out=to709(p);
+    // Simple ambient-light rendering: keep reference white at full output,
+    // preserve positive channel ratios above white; no claim of display-grade HDR roll-off.
+    double peak=std::max({1.0,out[0],out[1],out[2]});
+    for(auto& x:out) x=srgbEncode(x/peak);
+    return out;
+}
+inline ByteRGB mapByte(const Model& m, uint8_t r,uint8_t g,uint8_t b) {
+    auto rgb=mapPq(transform(m,{r/255.0,g/255.0,b/255.0}));
+    return {uint8_t(std::lround(rgb[0]*255)),uint8_t(std::lround(rgb[1]*255)),uint8_t(std::lround(rgb[2]*255))};
+}
+// Fit an affine correction in code space from *measured* RGB to known
+// PQ/BT.2020 values. Reserve every fifth sample for out-of-fit validation.
+inline bool fitAffine(const std::vector<Sample>& samples,bool pq,Model& model) {
+    double a[4][7]{};
+    for(std::size_t i=0;i<samples.size();++i) {
+        if(i%5==0) continue;
+        const auto& s=samples[i]; auto t=pq?expectedPq(s.reference):s.reference;
+        double x[4]={s.captured[0],s.captured[1],s.captured[2],1.0};
+        for(int row=0;row<4;++row) {
+            for(int col=0;col<4;++col) a[row][col]+=x[row]*x[col];
+            for(int c=0;c<3;++c) a[row][4+c]+=x[row]*t[c];
+        }
+    }
+    for(int col=0;col<4;++col) {
+        int pivot=col;
+        for(int row=col+1;row<4;++row) if(std::abs(a[row][col])>std::abs(a[pivot][col])) pivot=row;
+        if(!std::isfinite(a[pivot][col]) || std::abs(a[pivot][col])<1e-9) return false;
+        for(int j=0;j<7;++j) std::swap(a[pivot][j],a[col][j]);
+        const double div=a[col][col];
+        for(int j=col;j<7;++j) a[col][j]/=div;
+        for(int row=0;row<4;++row) if(row!=col) {
+            const double f=a[row][col];
+            for(int j=col;j<7;++j) a[row][j]-=f*a[col][j];
+        }
+    }
+    for(int c=0;c<3;++c) for(int j=0;j<4;++j) {
+        model.affine[c][j]=a[j][4+c];
+        if(!std::isfinite(model.affine[c][j])) return false;
+    }
+    return true;
+}
+inline bool fit(const std::vector<Sample>& samples,Model& model) {
+    if(samples.size()!=17u*17u*17u) return false;
+    for(const auto& s:samples) for(double c:s.captured) if(!std::isfinite(c)||c<0||c>1) return false;
+    for(const auto& s:samples) for(double c:s.reference) if(!std::isfinite(c)||c<0||c>1) return false;
+    Model sdr;
+    if(!fitAffine(samples,true,model)||!fitAffine(samples,false,sdr)) return false;
+    double pqSq=0,sdrSq=0,rgbSq=0,baselineSq=0,maxPq=0,maxRgb=0; std::size_t n=0;
+    for(std::size_t i=0;i<samples.size();i+=5) {
+        const auto& s=samples[i]; auto expected=expectedPq(s.reference);
+        auto p=transform(model,s.captured), d=transform(sdr,s.captured);
+        auto mapped=mapPq(p), baseline=mapPq(s.captured);
+        for(int c=0;c<3;++c) {
+            double e=(p[c]-expected[c])*255, se=(d[c]-s.reference[c])*255;
+            double re=(mapped[c]-s.reference[c])*255, be=(baseline[c]-s.reference[c])*255;
+            pqSq+=e*e; sdrSq+=se*se; rgbSq+=re*re; baselineSq+=be*be;
+            maxPq=std::max(maxPq,std::abs(e)); maxRgb=std::max(maxRgb,std::abs(re)); ++n;
+        }
+    }
+    model.pqRmse=std::sqrt(pqSq/n); model.sdrRmse=std::sqrt(sdrSq/n);
+    model.rgbRmse=std::sqrt(rgbSq/n); model.baselineRgbRmse=std::sqrt(baselineSq/n);
+    model.pqMax=maxPq; model.rgbMax=maxRgb;
+    // Refuse unknown transfer functions, SDR video, clipping/strongly distorted
+    // captures, swapped channels, or implausible extrapolation. Do not replace an
+    // existing LUT on failure. This is deliberately conservative for testing.
+    for(int c=0;c<3;++c) {
+        if(model.affine[c][c]<0.65||model.affine[c][c]>1.55||std::abs(model.affine[c][3])>0.15) return false;
+        for(int j=0;j<3;++j) if(j!=c&&std::abs(model.affine[c][j])>0.30) return false;
+    }
+    return model.pqRmse<=3.0 && model.pqMax<=12.0 && model.pqRmse+0.5<model.sdrRmse
+        && model.rgbRmse<=12.0 && model.rgbMax<=65.0
+        && model.rgbRmse<=model.baselineRgbRmse+0.5;
+}
+inline void fillPlane(const Model& model,uint8_t b,uint8_t* dest) {
+    // R fastest, then G, then B, packed RGB output matches HyperHDR LUT_INDEX.
+    for(int g=0;g<256;++g) for(int r=0;r<256;++r) {
+        auto out=mapByte(model,uint8_t(r),uint8_t(g),b);
+        const std::size_t idx=(std::size_t(g)*256+r)*3;
+        std::copy(out.begin(),out.end(),dest+idx);
+    }
+}
+}

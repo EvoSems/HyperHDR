@@ -96,6 +96,8 @@ private:
 	void error(QString message);
 	void handleImage(const Image<ColorRgb>& image);
 	void calibration();
+	void calibrateNativeRgb();
+	int _nativeRgbMode = -1; // -1 unknown, 0 existing YUV, 1 BGR3, 2 RGB3
 	bool setTestData();
 	void capturedPrimariesCorrection(ColorSpaceMath::HDR_GAMMA gamma, double gammaHLG, double nits, int coef, linalg::mat<double, 3, 3>& convert_bt2020_to_XYZ, linalg::mat<double, 3, 3>& convert_XYZ_to_corrected, bool printDebug = false);	
 

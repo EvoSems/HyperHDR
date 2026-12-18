@@ -30,6 +30,8 @@
 #include <utils/FrameDecoder.h>
 #include <utils/InternalClock.h>
 #include <QFile>
+#include <QFileInfo>
+#include <QDir>
 
 #ifdef ENABLE_ZSTD
 	#include <utils-zstd/utils-zstd.h>
@@ -46,6 +48,33 @@ void LutLoader::loadLutFile(const LoggerName& _log, PixelFormat color, const QLi
 	bool is_yuv = (color == PixelFormat::YUYV);
 
 	_lutBufferInit = false;
+
+	// Native Linux RGB profiles are loaded only for the matching packed format.
+	// Leave the combined RGB/YUV LUT and its compressed variant untouched.
+	if (color == PixelFormat::BGR24 || color == PixelFormat::RGB24_V4L2)
+	{
+		if (_hdrToneMappingEnabled && !files.isEmpty())
+		{
+			const QString name = color == PixelFormat::BGR24 ? "lut_native_bgr24.3d" : "lut_native_rgb24.3d";
+			const QString path = QFileInfo(files.first()).absoluteDir().filePath(name);
+			QFile native(path);
+			if (native.open(QIODevice::ReadOnly))
+			{
+				if (native.size() == LUT_FILE_SIZE)
+				{
+					_lut.resize(LUT_FILE_SIZE + LUT_MEMORY_ALIGN);
+					if (_lut.data() && native.read(reinterpret_cast<char*>(_lut.data()), LUT_FILE_SIZE) == LUT_FILE_SIZE)
+					{
+						_lutBufferInit = true;
+						if (_log.size()) Info(_log, "Loaded native RGB HDR LUT: {:s}", path);
+						return;
+					}
+				}
+				if (_log.size()) Warning(_log, "Invalid native RGB LUT; using existing combined LUT: {:s}", path);
+			}
+		}
+		color = PixelFormat::RGB24;
+	}
 
 	if (color != PixelFormat::RGB24 && color != PixelFormat::YUYV)
 	{

@@ -28,6 +28,7 @@
 
 #include <utils/FrameDecoder.h>
 #include <utils/VectorizedDecoders.h>
+#include <utils/Bgr24Decoder.h>
 #include <utils/FrameDecoderUtils.h>
 #include <base/AutomaticToneMapping.h>
 #include <utils/Logger.h>
@@ -48,6 +49,7 @@ void FrameDecoder::processImageVector(
 	// validate format
 	if (pixelFormat != PixelFormat::YUYV && pixelFormat != PixelFormat::UYVY &&
 		pixelFormat != PixelFormat::XRGB && pixelFormat != PixelFormat::RGB24 &&
+		pixelFormat != PixelFormat::BGR24 && pixelFormat != PixelFormat::RGB24_V4L2 &&
 		pixelFormat != PixelFormat::I420 && pixelFormat != PixelFormat::NV12 &&
 		pixelFormat != PixelFormat::P010 && pixelFormat != PixelFormat::MJPEG)
 	{
@@ -220,6 +222,24 @@ void FrameDecoder::processImageVector(
 				lutBuffer, currentDest, endDest);
 		}
 
+		return;
+	}
+
+	// V4L2 BGR3 is packed B, G, R, with top-down scanlines. The existing
+	// RGB24 path also reads BGR bytes but expects bottom-up scanlines.
+	if (pixelFormat == PixelFormat::BGR24)
+	{
+		BGR24_DECODER::decode<Quarter, UseToneMapping>(
+			data, lineLength, _cropLeft, _cropTop, outputWidth, outputHeight,
+			lutBuffer, destMemory);
+		return;
+	}
+
+	if (pixelFormat == PixelFormat::RGB24_V4L2)
+	{
+		BGR24_DECODER::decode<Quarter, UseToneMapping, false>(
+			data, lineLength, _cropLeft, _cropTop, outputWidth, outputHeight,
+			lutBuffer, destMemory);
 		return;
 	}
 

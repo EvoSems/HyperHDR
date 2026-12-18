@@ -81,7 +81,8 @@ static const V4L2Grabber::HyperHdrFormat supportedFormats[] =
 	{ V4L2_PIX_FMT_YUYV,   PixelFormat::YUYV },
 	{ V4L2_PIX_FMT_UYVY,   PixelFormat::UYVY },
 	{ V4L2_PIX_FMT_XRGB32, PixelFormat::XRGB },
-	{ V4L2_PIX_FMT_RGB24,  PixelFormat::RGB24 },
+	{ V4L2_PIX_FMT_RGB24,  PixelFormat::RGB24_V4L2 },
+	{ V4L2_PIX_FMT_BGR24,  PixelFormat::BGR24 },
 	{ V4L2_PIX_FMT_YUV420, PixelFormat::I420 },
 	{ V4L2_PIX_FMT_NV12,   PixelFormat::NV12 },
 	{ V4L2_PIX_FMT_MJPEG,  PixelFormat::MJPEG },
@@ -152,7 +153,7 @@ void V4L2Grabber::setHdrToneMappingEnabled(int mode)
 				|| (_actualVideoFormat == PixelFormat::P010) || (_actualVideoFormat == PixelFormat::MJPEG))
 				loadLutFile(PixelFormat::YUYV);
 			else
-				loadLutFile(PixelFormat::RGB24);
+				loadLutFile((_actualVideoFormat == PixelFormat::BGR24 || _actualVideoFormat == PixelFormat::RGB24_V4L2) ? _actualVideoFormat : PixelFormat::RGB24);
 			_V4L2WorkerManager.Start();
 		}
 		emit SignalSetNewComponentStateToAllInstances(hyperhdr::Components::COMP_HDR, (mode != 0));
@@ -270,7 +271,7 @@ bool V4L2Grabber::init()
 			if (_enc != PixelFormat::NO_CHANGE)
 			{
 				strict = true;
-				if (val.pf != _enc)
+				if (val.pf != _enc && !(_enc == PixelFormat::RGB24 && val.pf == PixelFormat::RGB24_V4L2))
 					continue;
 			}
 
@@ -1025,11 +1026,25 @@ bool V4L2Grabber::init_device(QString selectedDeviceName, DevicePropertiesItem p
 		break;
 
 		case V4L2_PIX_FMT_RGB24:
+		case V4L2_PIX_FMT_BGR24:
 		{
-			loadLutFile(PixelFormat::RGB24);
-			_actualVideoFormat = PixelFormat::RGB24;
-			_frameByteSize = props.x * props.y * 3;
-			Info(_log, "Video pixel format is set to: RGB24");
+			if (fmt.fmt.pix.width != static_cast<unsigned int>(props.x) ||
+				fmt.fmt.pix.height != static_cast<unsigned int>(props.y))
+			{
+				throw_exception("Packed RGB driver returned an unexpected resolution");
+				return false;
+			}
+			if (_lineLength == 0)
+				_lineLength = props.x * 3;
+			if (_lineLength < props.x * 3)
+			{
+				throw_exception("Invalid packed RGB bytesperline");
+				return false;
+			}
+			_actualVideoFormat = fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_BGR24 ? PixelFormat::BGR24 : PixelFormat::RGB24_V4L2;
+			loadLutFile(_actualVideoFormat);
+			_frameByteSize = _lineLength * (props.y - 1) + props.x * 3;
+			Info(_log, "Video pixel format is set to: {:s} (native packed RGB, top-down)", pixelFormatToString(_actualVideoFormat));
 		}
 		break;
 
@@ -1071,7 +1086,7 @@ bool V4L2Grabber::init_device(QString selectedDeviceName, DevicePropertiesItem p
 
 		default:
 		{
-			throw_exception("Only pixel formats MJPEG, YUYV, RGB24, XRGB, I420 and NV12 are supported");
+			throw_exception("Only pixel formats MJPEG, YUYV, UYVY, RGB24, BGR24, XRGB, I420, NV12 and P010 are supported");
 
 			return false;
 		}
@@ -1257,7 +1272,7 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 							}
 							else
 							{
-								loadLutFile(PixelFormat::RGB24, true);
+								loadLutFile((_actualVideoFormat == PixelFormat::BGR24 || _actualVideoFormat == PixelFormat::RGB24_V4L2) ? _actualVideoFormat : PixelFormat::RGB24, true);
 							}
 
 							if (!_lutBufferInit)

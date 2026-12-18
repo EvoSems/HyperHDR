@@ -39,6 +39,9 @@
 #endif
 
 #include <QCoreApplication>
+#include <QSaveFile>
+#include <QTextStream>
+#include <lut-calibrator/NativeRgbCalibration.h>
 #include <QRunnable>
 #include <QThreadPool>
 #include <utils/Logger.h>
@@ -344,6 +347,7 @@ void LutCalibrator::startHandler()
 	_capturedColors.reset();
 	_capturedColors = std::make_shared<CapturedColors>();
 	bestResult = std::make_shared<BestResult>();
+	_nativeRgbMode = -1;
 
 	if (setTestData())
 	{
@@ -444,15 +448,24 @@ void LutCalibrator::handleImage(const Image<ColorRgb>& image)
 	}
 
 	auto pixelFormat = image.getOriginFormat();
-	if (pixelFormat != PixelFormat::NV12 && pixelFormat != PixelFormat::MJPEG && pixelFormat != PixelFormat::YUYV && pixelFormat != PixelFormat::P010)
+	const int nativeMode = pixelFormat == PixelFormat::BGR24 ? 1 :
+		(pixelFormat == PixelFormat::RGB24_V4L2 ? 2 : 0);
+	if (!nativeMode && pixelFormat != PixelFormat::NV12 && pixelFormat != PixelFormat::MJPEG && pixelFormat != PixelFormat::YUYV && pixelFormat != PixelFormat::P010)
 	{
-		error("Only NV12/MJPEG/YUYV/P010 video format for the USB grabber and NV12 for the flatbuffers source are supported for the LUT calibration.");
+		error("Unsupported calibration format. Use NV12/MJPEG/YUYV/P010 or native Linux BGR24/RGB24-V4L2.");
 		return;
 	}
-	else if (pixelFormat == PixelFormat::P010)
+	if (_nativeRgbMode != -1 && _nativeRgbMode != nativeMode)
 	{
-		bestResult->signal.isSourceP010 = true;
+		_forcedExit = true;
+		error("Capture format changed during calibration; start again with a fixed format.");
+		return;
 	}
+	if (_nativeRgbMode == -1 && nativeMode)
+		Info(_log, "Experimental native RGB calibration: capture HDR10 PQ/BT.2020 test boards; existing YUV LUT will be preserved");
+	_nativeRgbMode = nativeMode;
+	if (pixelFormat == PixelFormat::P010)
+		bestResult->signal.isSourceP010 = true;
 
 	int boardIndex = -1;
 
@@ -1623,6 +1636,97 @@ QString LutCalibrator::CreateLutFile(const LoggerName& _log, QString _rootPath, 
 	return QString();
 }
 
+// Reuse only the board geometry and raw sample histogram. Do not feed RGB
+// through the YUV aggregate (which intentionally sets neutral U/V to 128),
+// YUV fine-tuning, or YUV LUT generator.
+void LutCalibrator::calibrateNativeRgb()
+{
+	using namespace NativeRgbCalibration;
+	const QString stem = _nativeRgbMode == 1 ? "lut_native_bgr24" : "lut_native_rgb24";
+	const QString path = _rootPath + "/" + stem + ".3d";
+	const QString csvPath = _rootPath + "/" + stem + "_samples.csv";
+	std::vector<Sample> samples;
+	samples.reserve(SCREEN_COLOR_DIMENSION * SCREEN_COLOR_DIMENSION * SCREEN_COLOR_DIMENSION);
+	QString issue;
+	Model model;
+	QSaveFile csv(csvPath);
+	if (!csv.open(QIODevice::WriteOnly | QIODevice::Text))
+		issue = "Cannot write native RGB sample diagnostics";
+	else
+	{
+		QTextStream stream(&csv);
+		stream << "reference_r,reference_g,reference_b,capture_r,capture_g,capture_b,samples\n";
+		for (int r=0; r<SCREEN_COLOR_DIMENSION && issue.isEmpty(); ++r)
+			for (int g=0; g<SCREEN_COLOR_DIMENSION && issue.isEmpty(); ++g)
+				for (int b=0; b<SCREEN_COLOR_DIMENSION && issue.isEmpty(); ++b)
+				{
+					const auto& sample = _capturedColors->all[r][g][b];
+					const auto src = sample.getSourceRGB();
+					RGB raw{};
+					int count = 0;
+					// These are original byte triples from the identity LUT, not sample.yuv().
+					for (const auto& v : sample.getInputYUVColors())
+					{
+						raw[0] += double(v.first.x)*v.second;
+						raw[1] += double(v.first.y)*v.second;
+						raw[2] += double(v.first.z)*v.second;
+						count += v.second;
+					}
+					if (count <= 0) { issue = "Missing colour sample"; break; }
+					for (auto& channel : raw) channel /= count;
+					stream << src.x << ',' << src.y << ',' << src.z << ','
+					       << raw[0] << ',' << raw[1] << ',' << raw[2] << ',' << count << '\n';
+					for (auto& channel : raw) channel /= 255.0;
+					samples.push_back({raw, {src.x/255.0, src.y/255.0, src.z/255.0}});
+				}
+		stream.flush();
+		if (!issue.isEmpty() || stream.status() != QTextStream::Ok || !csv.commit())
+			issue = "Could not export all native RGB samples";
+	}
+	if (issue.isEmpty())
+	{
+		const bool accepted = fit(samples,model);
+		Info(_log, "Native RGB held-out PQ code RMSE {:.3f}/255 (max {:.3f}); SDR hypothesis {:.3f}; sRGB RMSE {:.3f}/255 (uncorrected {:.3f}, max {:.3f})",
+			model.pqRmse,model.pqMax,model.sdrRmse,model.rgbRmse,model.baselineRgbRmse,model.rgbMax);
+		const auto& black = samples.front().captured;
+		const auto& white = samples.back().captured;
+		Info(_log, "Native RGB reference black ({:.2f},{:.2f},{:.2f}), 200-nit reference white ({:.2f},{:.2f},{:.2f})",
+			black[0]*255,black[1]*255,black[2]*255,white[0]*255,white[1]*255,white[2]*255);
+		for (int channel=0; channel<3; ++channel)
+			Info(_log, "Native RGB affine row {:d}: {:.6f}, {:.6f}, {:.6f}, offset {:.6f}",
+				channel, model.affine[channel][0],model.affine[channel][1],model.affine[channel][2],model.affine[channel][3]);
+		if (!accepted) issue = "Native RGB validation failed; check HDR10/PQ output and capture range. Samples saved; previous LUT unchanged.";
+	}
+	if (issue.isEmpty() && !_forcedExit)
+	{
+		notifyCalibrationMessage("Building experimental native RGB HDR LUT...");
+		QSaveFile output(path);
+		if (!output.open(QIODevice::WriteOnly))
+			issue = "Cannot open native RGB LUT for writing";
+		else
+		{
+			std::vector<uint8_t> plane(PlaneBytes);
+			for (int b=0; b<256 && issue.isEmpty(); ++b)
+			{
+				if (_forcedExit) { issue = "Calibration cancelled"; break; }
+				fillPlane(model, static_cast<uint8_t>(b), plane.data());
+				if (output.write(reinterpret_cast<const char*>(plane.data()), plane.size()) != static_cast<qint64>(plane.size()))
+					issue = "Error writing native RGB LUT";
+			}
+			if (issue.isEmpty() && !_forcedExit && !output.commit()) issue = "Could not atomically save native RGB LUT";
+		}
+	}
+	// Restore normal LUT loading even after rejected/cancelled measurements.
+	if (_forcedExit && issue.isEmpty()) issue = "Calibration cancelled";
+	emit GlobalSignals::getInstance()->SignalRequestComponent(hyperhdr::Components::COMP_HDR, -1, false);
+	emit GlobalSignals::getInstance()->SignalRequestComponent(hyperhdr::Components::COMP_HDR, -1, true);
+	if (_defaultComp == hyperhdr::COMP_VIDEOGRABBER || _defaultComp == hyperhdr::COMP_FLATBUFSERVER)
+		emit GlobalSignals::getInstance()->SignalRequestComponent(_defaultComp, -1, true);
+	if (!issue.isEmpty()) { error(issue); return; }
+	Info(_log, "Native RGB LUT saved: {:s}; diagnostics: {:s}", path, csvPath);
+	notifyCalibrationFinished();
+}
+
 void LutCalibrator::calibrate()
 {
 	#ifndef NDEBUG
@@ -1640,6 +1744,11 @@ void LutCalibrator::calibrate()
 	
 	_capturedColors->finilizeBoard();
 
+	if (_nativeRgbMode > 0)
+	{
+		calibrateNativeRgb();
+		return;
+	}
 
 	sendReport(_log, "Captured colors:\r\n" +
 				generateReport(false));

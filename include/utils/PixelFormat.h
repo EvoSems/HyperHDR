@@ -13,6 +13,8 @@ enum class PixelFormat {
 	NV12,
 	MJPEG,
 	P010,
+	BGR24,
+	RGB24_V4L2,
 	NO_CHANGE
 };
 
@@ -31,6 +33,14 @@ inline PixelFormat parsePixelFormat(const QString& pixelFormat)
 	else if (format.compare("rgb24") == 0)
 	{
 		return PixelFormat::RGB24;
+	}
+	else if (format.compare("rgb24-v4l2") == 0 || format.compare("rgb3") == 0)
+	{
+		return PixelFormat::RGB24_V4L2;
+	}
+	else if (format.compare("bgr24") == 0 || format.compare("bgr3") == 0)
+	{
+		return PixelFormat::BGR24;
 	}
 	else if (format.compare("xrgb") == 0)
 	{
@@ -70,6 +80,14 @@ inline QString pixelFormatToString(const PixelFormat& pixelFormat)
 	else if (pixelFormat == PixelFormat::RGB24)
 	{
 		return "rgb24";
+	}
+	else if (pixelFormat == PixelFormat::RGB24_V4L2)
+	{
+		return "rgb24-v4l2";
+	}
+	else if (pixelFormat == PixelFormat::BGR24)
+	{
+		return "bgr24";
 	}
 	else if (pixelFormat == PixelFormat::XRGB)
 	{
