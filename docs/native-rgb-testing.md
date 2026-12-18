@@ -1,6 +1,6 @@
 # Experimental native RGB24/BGR24 capture and HDR10 calibration (v22)
 
-This V3 branch extends the V1 and V2 experimental patches tested on HyperHDR v22.0.0.0 (upstream commit `e5bda285227cbd38bce60da6a442dde936fd9e7a`). The original code-only commit is `2793470b5bdbbe6a942d32d114cc286a8ca5c8db`; the original branch `experimental/v22-native-rgb24` remains available as a rollback. It is not an official HyperHDR release.
+This V3.1 branch extends the V1 and V2 experimental patches tested on HyperHDR v22.0.0.0 (upstream commit `e5bda285227cbd38bce60da6a442dde936fd9e7a`). The original code-only commit is `2793470b5bdbbe6a942d32d114cc286a8ca5c8db`; the original branch `experimental/v22-native-rgb24` remains available as a rollback. It is not an official HyperHDR release.
 
 ## What changed
 
@@ -10,6 +10,51 @@ This V3 branch extends the V1 and V2 experimental patches tested on HyperHDR v22
 - Standalone decoder and native calibration tests.
 
 The model assumes the reference patterns represent sRGB mapped to BT.2020/PQ with 200-nit white. It is a deliberately experimental correction, not a general 10-bit HDR renderer or display colorimeter calibration. SDR uses the direct path with HDR tone mapping off; separate SDR correction, LCH correction in the native branch, HLG/Dolby Vision and new auto-HDR switching are not implemented.
+
+## V3.1: adaptive residual and neutral strengths
+
+V3.1 keeps the V1/V2 checks and the original outer holdout (every fifth patch).
+It partitions the remaining 80% into four inner folds; each inner affine and
+residual model is trained without its validation fold. The fixed grid tries
+Gaussian blend strengths 0, 0.25, 0.5, 0.75 and 1, with neutral correction
+strengths 0.5, 0.75 and 1. It pools out-of-fit inner metrics, selects the lowest
+perceptual RMS among candidates meeting the guardrails (neutral RMS breaks
+numerical ties), and refits only that candidate on the original training set.
+If no inner candidate qualifies, the previously defined fixed V3 model is
+tried once. There is no retry or strength selection based on the outer holdout.
+
+The final outer gate remains strict: no increase in maximum channel or OKLab
+error, the existing RMS budgets, at least 10% neutral RMS improvement, and
+bounded dark and near-neutral error. A new broad warm-midtone subset also must
+not regress by more than 0.10 code RMS; it is a proxy, not calibrated skin-tone
+ground truth. On rejection the accepted V2 model remains unchanged. Logging
+reports the selected weights, all reasons for rejection, both worst-case
+errors, and the protected-group metrics. Corrections still stay within the
+original 16-code bounds and the runtime uses the same 48 MiB LUT.
+
+Replay of the **earlier** private MS2130S HDR capture (not the later Pi session
+that triggered the V3 fallback), with 983 outer patches:
+
+| Measurement | V2 | V3.1 selected |
+| --- | ---: | ---: |
+| Byte RMS / 255 | 4.15962 | 4.15216 |
+| Worst channel error | 38 | 38 |
+| Neutral RMS / 255 | 3.01386 | 1.38444 |
+| OKLab x100 RMS | 0.696187 | 0.695831 |
+| OKLab x100 maximum | 2.05520 | 2.05520 |
+| Dark RMS | 1.08604 | 1.08604 |
+| Near-neutral RMS | 2.48157 | 2.41347 |
+| Warm midtone RMS | 2.47999 | 2.47999 |
+
+The selected strengths were 0.25 smooth and 0.75 neutral. Neutral RMS improved
+54.1% relative to V2 and the worst errors did not worsen. Fixed V3 did better
+on some metrics of this earlier capture, so V3.1 is not a guaranteed
+improvement over an already accepted V3 LUT. The later Pi CSV is required
+to verify whether V3.1 resolves that session's fallback. Synthetic tests,
+including outer-label perturbation, passed; invalid SDR data was rejected.
+No private calibration measurements or precomputed LUT are committed. The
+full Pi/Qt build, real HDMI replay of the latest session, physical LEDs and
+independent colourimeter verification remain to be tested.
 
 ## V3: smooth colour and neutral-axis refinement
 
@@ -69,10 +114,10 @@ The metrics are **digital code-value errors on held-out calibration patches**, n
 
 ## Reproduce the tested build on ARM64 Raspberry Pi OS
 
-The [build/test script](../tools/hyperhdr-v22-native-rgb-test.sh) now builds the actual checked-out V3 source rather than applying the old embedded v1 patch. It installs build dependencies without removal, uses a copied configuration in test mode, and does not replace the installed HyperHDR binary/service. For a fresh build, clone the V3 branch directly:
+The [build/test script](../tools/hyperhdr-v22-native-rgb-test.sh) now builds the actual checked-out V3.1 source rather than applying the old embedded v1 patch. It installs build dependencies without removal, uses a copied configuration in test mode, and does not replace the installed HyperHDR binary/service. For a fresh build, clone the V3.1 branch directly:
 
 ```sh
-git clone --recurse-submodules --branch experimental/v22-native-rgb24-v3 https://github.com/EvoSems/HyperHDR.git
+git clone --recurse-submodules --branch experimental/v22-native-rgb24-v3.1 https://github.com/EvoSems/HyperHDR.git
 cd HyperHDR
 bash tools/hyperhdr-v22-native-rgb-test.sh --probe
 bash tools/hyperhdr-v22-native-rgb-test.sh --build
@@ -90,7 +135,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude tests/codec_test/native_rgb_c
 /tmp/native-rgb-calibration-selftest
 ```
 
-For HDR calibration select native BGR24/RGB24, full frame without cropping/quarter scaling, turn off automatic HDR switching, disable LCH correction and use the official [HyperHDR HDR test pattern](https://wiki.hyperhdr.eu/LUT-calibration). Confirm genuine HDR10 PQ input on the HDMI receiver. After calibration enable HDR tone mapping and check the log for `Native RGB refinement accepted` and `Native RGB V3 natural refinement accepted` (or an explicit fallback), `Native RGB LUT saved` and `Loaded native RGB HDR LUT`. A normal fresh HDR calibration automatically attempts V2 and V3, then retains the highest validated model; it does not require downloading a precomputed LUT. Rebuilding alone does not rewrite an existing LUT. The optional standalone CSV replay can also test private measurements without a GUI: `/tmp/native-rgb-calibration-selftest /path/to/lut_native_bgr24_samples.csv /tmp/test-lut.3d`. Do not publish device-specific samples or LUTs. For SDR use tone mapping off. Keep the generated LUT and samples local; calibration depends on the particular capture device and source configuration.
+For HDR calibration select native BGR24/RGB24, full frame without cropping/quarter scaling, turn off automatic HDR switching, disable LCH correction and use the official [HyperHDR HDR test pattern](https://wiki.hyperhdr.eu/LUT-calibration). Confirm genuine HDR10 PQ input on the HDMI receiver. After calibration enable HDR tone mapping and check the log for `Native RGB refinement accepted` and `Native RGB V3.1 adaptive refinement accepted` (or an explicit fallback), `Native RGB LUT saved` and `Loaded native RGB HDR LUT`. A normal fresh HDR calibration automatically attempts V2 and V3.1, then retains the highest validated model; it does not require downloading a precomputed LUT. Rebuilding alone does not rewrite an existing LUT. The optional standalone CSV replay can also test private measurements without a GUI: `/tmp/native-rgb-calibration-selftest /path/to/lut_native_bgr24_samples.csv /tmp/test-lut.3d`. Do not publish device-specific samples or LUTs. For SDR use tone mapping off. Keep the generated LUT and samples local; calibration depends on the particular capture device and source configuration.
 
 ## Next steps
 
