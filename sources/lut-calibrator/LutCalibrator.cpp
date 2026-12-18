@@ -1696,6 +1696,13 @@ void LutCalibrator::calibrateNativeRgb()
 			Info(_log, "Native RGB affine row {:d}: {:.6f}, {:.6f}, {:.6f}, offset {:.6f}",
 				channel, model.affine[channel][0],model.affine[channel][1],model.affine[channel][2],model.affine[channel][3]);
 		if (!accepted) issue = "Native RGB validation failed; check HDR10/PQ output and capture range. Samples saved; previous LUT unchanged.";
+		else
+		{
+			const bool refined = fitRefinement(samples, model);
+			Info(_log, "Native RGB refinement {}: held-out byte RMSE {:.3f} -> {:.3f}/255; max {:.3f} -> {:.3f}/255",
+				refined ? "accepted" : "rejected (using validated affine model)",
+				model.affineByteRmse, model.refinedByteRmse, model.affineByteMax, model.refinedByteMax);
+		}
 	}
 	if (issue.isEmpty() && !_forcedExit)
 	{

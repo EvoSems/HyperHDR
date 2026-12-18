@@ -3,6 +3,9 @@
 #include <cassert>
 #include <iostream>
 #include <iomanip>
+#include <fstream>
+#include <sstream>
+#include <string>
 using namespace NativeRgbCalibration;
 
 static std::vector<Sample> generate(int mode) {
@@ -21,7 +24,35 @@ static std::vector<Sample> generate(int mode) {
     }
     return out;
 }
-int main() {
+// Optional private real-device CSV replay, without committing hardware data to Git.
+static int replay(const char* csv,const char* output) {
+    std::ifstream f(csv); std::string line;
+    if(!std::getline(f,line) || line!="reference_r,reference_g,reference_b,capture_r,capture_g,capture_b,samples") return 1;
+    std::vector<Sample> samples;
+    while(std::getline(f,line)) {
+        std::replace(line.begin(),line.end(),',',' ');
+        std::istringstream row(line);RGB ref{},raw{};int count=0;
+        if(!(row>>ref[0]>>ref[1]>>ref[2]>>raw[0]>>raw[1]>>raw[2]>>count) || count<=0) return 2;
+        for(double& v:ref) v/=255;
+        for(double& v:raw) v/=255;
+        samples.push_back({raw,ref});
+    }
+    Model m;
+    if(!fit(samples,m)) return 3;
+    const bool refined=fitRefinement(samples,m);
+    std::cout<<"Refinement "<<(refined?"accepted":"rejected; affine fallback")
+        <<": byte RMSE "<<m.affineByteRmse<<" -> "<<m.refinedByteRmse
+        <<", max "<<m.affineByteMax<<" -> "<<m.refinedByteMax<<std::endl;
+    if(output) {
+        std::ofstream o(output,std::ios::binary);std::vector<uint8_t> plane(PlaneBytes);
+        for(int b=0;b<256;++b) {fillPlane(m,uint8_t(b),plane.data());o.write(reinterpret_cast<const char*>(plane.data()),plane.size());}
+        if(!o.good()) return 4;
+    }
+    return 0;
+}
+int main(int argc,char** argv) {
+    if(argc==2 || argc==3) return replay(argv[1],argc==3?argv[2]:nullptr);
+    if(argc!=1) return 1;
     assert(std::abs(pqDecode(pqEncode(200))-200)<1e-7);
     assert(std::abs(pqDecode(pqEncode(1000))-1000)<1e-6);
     assert(std::abs(pqEncode(100)-0.5080784)<1e-6);
@@ -39,9 +70,29 @@ int main() {
             auto white=mapByte(m,uint8_t(std::round(gray.captured[0]*255)),uint8_t(std::round(gray.captured[1]*255)),uint8_t(std::round(gray.captured[2]*255)));
             assert(white[0]>=250&&white[1]>=250&&white[2]>=250);
             if(mode==1) assert(m.rgbRmse<m.baselineRgbRmse);
+            const bool refined=fitRefinement(s,m);
+            // The third synthetic case reduces aggregate error but worsens its maximum;
+            // it must fall back to the validated v1 model.
+            assert(refined==(mode!=5));
+            assert(bool(m.refinement)==refined);
+            if(refined) {
+                assert(m.refinedByteRmse<m.affineByteRmse && m.refinedByteMax<=m.affineByteMax);
+                auto stillBlack=mapByte(m,uint8_t(std::round(s.front().captured[0]*255)),uint8_t(std::round(s.front().captured[1]*255)),uint8_t(std::round(s.front().captured[2]*255)));
+                assert(stillBlack==black);
+            }
+            std::cout<<"  refinement "<<(refined?"accepted":"fallback")<<": "<<m.affineByteRmse<<" -> "<<m.refinedByteRmse<<std::endl;
         }
     }
-    Model m; assert(fit(generate(0),m));
+    auto samples=generate(0);
+    Model m; assert(fit(samples,m));
+    const Model affine=m;
+    assert(fitRefinement(samples,m));
+    // Validate the bounded correction and the out-of-support fallback.
+    for(int b: {0,16,80,140,200,255}) for(int g: {0,48,100,160,255}) for(int r: {0,40,90,140,250}) {
+        const auto old=mapByte(affine,r,g,b), now=mapByte(m,r,g,b);
+        for(int c=0;c<3;++c) assert(std::abs(int(old[c])-int(now[c]))<=16);
+        if(r>=200||g>=200||b>=200) assert(old==now);
+    }
     std::vector<uint8_t> lut(LutBytes);
     // Exercise complete LUT generation and verify byte order and boundaries.
     for(int b=0;b<256;++b) fillPlane(m,uint8_t(b),lut.data()+std::size_t(b)*PlaneBytes);
@@ -50,5 +101,5 @@ int main() {
         std::size_t i=(std::size_t(r)|(std::size_t(g)<<8)|(std::size_t(b)<<16))*3;
         for(int c=0;c<3;++c) assert(lut[i+c]==result[c]);
     }
-    std::cout<<"PASS: native HDR10 fit, limited/full signal, validation rejection and whole 48 MiB LUT indexing"<<std::endl;
+    std::cout<<"PASS: HDR10 validation, residual acceptance/fallback, bounded correction, full 48 MiB LUT indexing"<<std::endl;
 }

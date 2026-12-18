@@ -9,6 +9,7 @@
 #include <vector>
 #include <limits>
 #include <cstddef>
+#include <lut-calibrator/NativeRgbRefinement.h>
 
 namespace NativeRgbCalibration {
 using RGB = std::array<double,3>;
@@ -21,6 +22,8 @@ struct Model {
     std::array<std::array<double,4>,3> affine{};
     double pqRmse = 0, pqMax = 0, sdrRmse = 0;
     double rgbRmse = 0, rgbMax = 0, baselineRgbRmse = 0;
+    std::shared_ptr<const RgbResidualModel> refinement;
+    double affineByteRmse = 0, refinedByteRmse = 0, affineByteMax = 0, refinedByteMax = 0;
 };
 inline double clip(double x) { return std::clamp(x,0.0,1.0); }
 inline double srgbDecode(double x) { x=clip(x); return x<=0.04045 ? x/12.92 : std::pow((x+0.055)/1.055,2.4); }
@@ -66,7 +69,9 @@ inline RGB mapPq(RGB p) {
     return out;
 }
 inline ByteRGB mapByte(const Model& m, uint8_t r,uint8_t g,uint8_t b) {
-    auto rgb=mapPq(transform(m,{r/255.0,g/255.0,b/255.0}));
+    RGB input{r/255.0,g/255.0,b/255.0};
+    auto rgb=mapPq(transform(m,input));
+    if(m.refinement) rgb=m.refinement->correct(input,rgb);
     return {uint8_t(std::lround(rgb[0]*255)),uint8_t(std::lround(rgb[1]*255)),uint8_t(std::lround(rgb[2]*255))};
 }
 // Fit an affine correction in code space from *measured* RGB to known
@@ -101,6 +106,7 @@ inline bool fitAffine(const std::vector<Sample>& samples,bool pq,Model& model) {
     return true;
 }
 inline bool fit(const std::vector<Sample>& samples,Model& model) {
+    model=Model{};
     if(samples.size()!=17u*17u*17u) return false;
     for(const auto& s:samples) for(double c:s.captured) if(!std::isfinite(c)||c<0||c>1) return false;
     for(const auto& s:samples) for(double c:s.reference) if(!std::isfinite(c)||c<0||c>1) return false;
@@ -132,6 +138,52 @@ inline bool fit(const std::vector<Sample>& samples,Model& model) {
         && model.rgbRmse<=12.0 && model.rgbMax<=65.0
         && model.rgbRmse<=model.baselineRgbRmse+0.5;
 }
+// After the original PQ/SDR validation, learn bounded local sRGB residuals from
+// the same 80% training partition. Never use held-out target colours to fit.
+inline bool fitRefinement(const std::vector<Sample>& samples,Model& model) {
+    model.refinement.reset();
+    model.affineByteRmse=model.refinedByteRmse=model.affineByteMax=model.refinedByteMax=0;
+    if(samples.size()!=17u*17u*17u) return false;
+    std::vector<RGB> capture,mapped,residual;
+    for(std::size_t i=0;i<samples.size();++i) if(i%5!=0) {
+        const auto& s=samples[i];
+        RGB code{},error{}; auto base=mapPq(transform(model,s.captured));
+        for(int c=0;c<3;++c) {code[c]=s.captured[c]*255; error[c]=s.reference[c]-base[c];}
+        capture.push_back(code); mapped.push_back(base); residual.push_back(error);
+    }
+    auto candidate=std::make_shared<RgbResidualModel>(std::move(capture),std::move(mapped),std::move(residual));
+    // Measure actual byte-LUT output (including quantisation), not continuous model output.
+    double oldSq=0,newSq=0,oldMax=0,newMax=0;
+    double darkOld=0,darkNew=0,neutralOld=0,neutralNew=0;
+    std::size_t n=0,darkCount=0,neutralCount=0;
+    for(std::size_t i=0;i<samples.size();i+=5) {
+        const auto& s=samples[i]; RGB input{};
+        for(int c=0;c<3;++c) input[c]=std::lround(clip(s.captured[c])*255)/255.0;
+        auto base=mapPq(transform(model,input)); auto refined=candidate->correct(input,base);
+        const auto mm=std::minmax_element(s.reference.begin(),s.reference.end());
+        for(int c=0;c<3;++c) {
+            const double e=std::lround(base[c]*255)-s.reference[c]*255;
+            const double f=std::lround(refined[c]*255)-s.reference[c]*255;
+            oldSq+=e*e;newSq+=f*f;oldMax=std::max(oldMax,std::abs(e));newMax=std::max(newMax,std::abs(f));++n;
+            if(*mm.second<0.25) {darkOld+=e*e;darkNew+=f*f;++darkCount;}
+            if(*mm.second-*mm.first<0.15) {neutralOld+=e*e;neutralNew+=f*f;++neutralCount;}
+        }
+    }
+    model.affineByteRmse=std::sqrt(oldSq/n);model.refinedByteRmse=std::sqrt(newSq/n);
+    model.affineByteMax=oldMax;model.refinedByteMax=newMax;
+    // Require meaningful improvement; avoid worsening worst error or protected dark/neutral groups.
+    const auto groupOkay=[](double old,double now,std::size_t count) {
+        return !count || std::sqrt(now/count)<=std::sqrt(old/count)+0.10;
+    };
+    if(!std::isfinite(model.refinedByteRmse) ||
+       model.refinedByteRmse+0.05>model.affineByteRmse ||
+       model.refinedByteRmse>0.99*model.affineByteRmse ||
+       newMax>oldMax || !groupOkay(darkOld,darkNew,darkCount) ||
+       !groupOkay(neutralOld,neutralNew,neutralCount)) return false;
+    model.refinement=std::move(candidate);
+    return true;
+}
+
 inline void fillPlane(const Model& model,uint8_t b,uint8_t* dest) {
     // R fastest, then G, then B, packed RGB output matches HyperHDR LUT_INDEX.
     for(int g=0;g<256;++g) for(int r=0;r<256;++r) {
