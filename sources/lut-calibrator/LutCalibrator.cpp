@@ -1706,12 +1706,21 @@ void LutCalibrator::calibrateNativeRgb()
 			{
 				const bool natural = fitNaturalRefinement(samples, model);
 				if (model.naturalEvaluated)
-					Info(_log, "Native RGB V3 natural refinement {}: byte RMSE {:.3f} -> {:.3f}/255; neutral {:.3f} -> {:.3f}/255; OKLab x100 RMS {:.3f} -> {:.3f}",
+				{
+					Info(_log, "Native RGB V3.1 adaptive refinement {}: smooth {:.2f}, neutral strength {:.2f}; {}",
 						natural ? "accepted" : "rejected (using validated V2)",
-						model.refinedByteRmse, model.naturalByteRmse, model.v2NeutralRmse, model.naturalNeutralRmse,
-						model.v2PerceptualRmse, model.naturalPerceptualRmse);
+						model.naturalSmoothWeight, model.naturalNeutralStrength, model.naturalReason.c_str());
+					Info(_log, "Native RGB V3.1 byte RMS {:.3f} -> {:.3f}/255; max {:.3f} -> {:.3f}; neutral {:.3f} -> {:.3f}/255",
+						model.refinedByteRmse, model.naturalByteRmse, model.refinedByteMax, model.naturalByteMax,
+						model.v2NeutralRmse, model.naturalNeutralRmse);
+					Info(_log, "Native RGB V3.1 OKLab x100 RMS {:.6f} -> {:.6f}; max {:.6f} -> {:.6f}",
+						model.v2PerceptualRmse, model.naturalPerceptualRmse, model.v2PerceptualMax, model.naturalPerceptualMax);
+					Info(_log, "Native RGB V3.1 protected byte RMS: dark {:.3f} -> {:.3f}, near-neutral {:.3f} -> {:.3f}, warm midtones {:.3f} -> {:.3f}",
+						model.v2DarkRmse, model.naturalDarkRmse, model.v2NearRmse, model.naturalNearRmse,
+						model.v2WarmRmse, model.naturalWarmRmse);
+				}
 				else
-					Info(_log, "Native RGB V3 natural refinement skipped: insufficient monotonic neutral-ramp data; using validated V2");
+					Info(_log, "Native RGB V3.1 adaptive refinement skipped: {}; using validated V2", model.naturalReason.c_str());
 			}
 
 		}
