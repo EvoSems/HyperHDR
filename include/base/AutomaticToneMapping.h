@@ -28,6 +28,7 @@
 #pragma once
 
 #include <utils/Logger.h>
+#include <cstdint>
 
 class AutomaticToneMapping
 {	
@@ -40,6 +41,8 @@ public:
 	void finilize();
 	void setConfig(bool enabled, const ToneMappingThresholds& newConfig, int timeInSec, int timeToDisableInMSec);
 	void setToneMapping(bool enabled);
+	void resetDetection();
+	void scanNativeRgb(const uint8_t* data, int size, int width, int height, int stride, bool bgr);
 
 	void scan_YUYV(int width, uint8_t* currentSource);
 	void scan_Y_UV_8(int width, uint8_t* currentSourceY, uint8_t* currentSourceUV);
@@ -76,6 +79,7 @@ private:
 
 	ToneMappingThresholds _config, _running;
 	bool _triggered;
+	uint64_t _nativeScanPhase = 0;
 
 	bool _modeSDR;
 	long _startedTime;

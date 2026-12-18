@@ -59,3 +59,30 @@ from the source directory. Reuse the existing test configuration with
 No LUT regeneration is needed solely for this maintenance change. To validate
 the restart paths, test repeated HDR on/off toggles and a fresh calibration,
 then check for real driver errors and confirm the native LUT reloads.
+
+## V3.2.2: experimental automatic tone mapping for native RGB
+
+- Native V4L2 BGR24 and RGB24-V4L2 now support the existing automatic tone
+  mapping thresholds in quarter-frame mode.
+- The capture thread samples the original packed RGB bytes, computes approximate
+  BT.709 brightness/chroma code values for detection only, and feeds the existing
+  threshold timers. Neither the decoded image nor the LUT is modified. Padding
+  bytes and truncated frames are ignored; near-black/no-picture frames reset
+  the timers. This does not require RGB-to-YUV conversion of the displayed image.
+- Full-resolution calibration remains manual. Disable automatic tone mapping
+  when calibrating, or if automatic decisions are unsuitable for your source.
+
+This is a **content heuristic**, not HDMI metadata detection. Dark SDR and bright
+or highly saturated HDR can be misclassified. The result depends on the capture
+device's code range and content; use manual HDR mode if exact switching matters.
+
+Start with Y/U/V thresholds 180/175/160, enable delay 30 seconds and disable
+delay 500 ms. Play a known SDR clip with bright neutral and saturated colors, then
+a known HDR10 clip, and watch the AUTOTONEMAPPING messages and HDR state. Adjust
+thresholds only on evidence from both formats. No LUT regeneration is needed.
+
+Standalone scanner regression:
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -Iinclude tests/codec_test/native_rgb_tone_mapping_test.cpp -o /tmp/native-rgb-tone-mapping-selftest
+/tmp/native-rgb-tone-mapping-selftest
+```

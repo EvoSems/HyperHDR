@@ -995,8 +995,15 @@ void Grabber::setAutomaticToneMappingConfig(bool enabled, const AutomaticToneMap
 	_automaticToneMapping.setConfig(enabled, newConfig, timeInSec, timeToDisableInMSec);
 	if (_automaticToneMapping.prepare() && !_qframe)
 		Error(_log, "Automatic tone mapping requires 'Scale frame size to 25%' mode enabled");
-	if (_automaticToneMapping.prepare() && (_enc != PixelFormat::YUYV && _enc != PixelFormat::NV12 && _enc != PixelFormat::P010 ))
-		Warning(_log, "Automatic tone mapping requires YUYV/NV12/P010 video format");
+	const auto format = _enc == PixelFormat::NO_CHANGE ? _actualVideoFormat : _enc;
+	if (_automaticToneMapping.prepare() && format != PixelFormat::NO_CHANGE &&
+		format != PixelFormat::YUYV && format != PixelFormat::NV12 && format != PixelFormat::P010 &&
+		format != PixelFormat::BGR24 && format != PixelFormat::RGB24_V4L2
+#ifdef __linux__
+		&& format != PixelFormat::RGB24 // V4L2 legacy setting selects RGB3
+#endif
+		)
+		Warning(_log, "Automatic tone mapping requires YUYV/NV12/P010 or native V4L2 BGR24/RGB24 video format");
 
 }
 

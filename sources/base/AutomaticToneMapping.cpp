@@ -32,6 +32,7 @@
 #include <utils/InternalClock.h>
 #include <base/AutomaticToneMapping.h>
 #include <utils/Logger.h>
+#include <utils/NativeRgbToneMapping.h>
 
 #define DEFAULT_GRACEFUL_TIMEOUT 10
 
@@ -59,6 +60,35 @@ AutomaticToneMapping* AutomaticToneMapping::prepare()
 	{
 		return nullptr;
 	}
+}
+
+void AutomaticToneMapping::resetDetection()
+{
+	_startedTime = 0;
+	_endingTime = 0;
+	_running = _config;
+	_triggered = false;
+}
+
+void AutomaticToneMapping::scanNativeRgb(const uint8_t* data, int size, int width, int height,
+	int stride, bool bgr)
+{
+	if (!_enabled)
+		return;
+
+	const auto sample = NativeRgbToneMapping::scan(data, size, width, height, stride, bgr, _nativeScanPhase++);
+	if (!sample.hasSignal)
+	{
+		resetDetection();
+		return;
+	}
+
+	// Use the existing thresholds and hysteresis on the raw source codes.
+	// This is a scene heuristic, not HDMI HDR metadata.
+	checkY(sample.maximum.y);
+	checkU(sample.maximum.u);
+	checkV(sample.maximum.v);
+	finilize();
 }
 
 void AutomaticToneMapping::scan_YUYV(int width, uint8_t* currentSourceY)
@@ -209,8 +239,7 @@ void AutomaticToneMapping::setConfig(bool enabled, const ToneMappingThresholds& 
 	_config = newConfig;
 	_timeInSec = timeInSec;
 	_timeToDisableInMSec = timeToDisableInMSec;
-	_running = _config;
-	_triggered = false;
+	resetDetection();
 	Info(_log, "Enabled: {:s}, time to enable: {:d}s, time to disable: {:d}ms, thresholds: {{ {:d}, {:d}, {:d}}}", (enabled) ? "yes" : "no", _timeInSec, _timeToDisableInMSec, _config.y, _config.u, _config.v);
 }
 

@@ -656,6 +656,8 @@ bool V4L2Grabber::start()
 
 void V4L2Grabber::stop()
 {
+	if (_actualVideoFormat == PixelFormat::BGR24 || _actualVideoFormat == PixelFormat::RGB24_V4L2)
+		_automaticToneMapping.resetDetection();
 	if (_streamNotifier != nullptr && _streamNotifier->isEnabled())
 	{
 		_streamNotifier->setEnabled(false);
@@ -1214,6 +1216,7 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 {
 	bool		frameSend = false;
 	uint64_t	processFrameIndex = _currentFrame++;
+	const bool nativeRgb = _actualVideoFormat == PixelFormat::BGR24 || _actualVideoFormat == PixelFormat::RGB24_V4L2;
 
 	// frame skipping
 	if ((processFrameIndex % _fpsSoftwareDecimation != 0) && (_fpsSoftwareDecimation > 1))
@@ -1223,11 +1226,26 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 	if (size < _frameByteSize && _actualVideoFormat != PixelFormat::MJPEG)
 	{
 		Error(_log, "Frame too small: {:d} != {:d}", size, _frameByteSize);
+		if (nativeRgb)
+			_automaticToneMapping.resetDetection();
 	}
 	else
 	{
 		if (_V4L2WorkerManager.isActive())
 		{
+			// Inspect native source pixels on the capture thread, before any LUT
+			// or worker dispatch. Full-size LUT calibration must remain manual.
+			// Native workers never share the mutable detector state.
+			if (nativeRgb && _automaticToneMapping.prepare())
+			{
+				if (_qframe && !isCalibrating())
+					_automaticToneMapping.scanNativeRgb(static_cast<const uint8_t*>(frameImageBuffer),
+						size, _actualWidth, _actualHeight, _lineLength,
+						_actualVideoFormat == PixelFormat::BGR24);
+				else
+					_automaticToneMapping.resetDetection();
+			}
+
 			// stats
 			int64_t now = InternalClock::now();
 			int64_t diff = now - frameStat.frameBegin;
@@ -1312,7 +1330,7 @@ bool V4L2Grabber::process_image(v4l2_buffer* buf, const void* frameImageBuffer, 
 							(uint8_t*)frameImageBuffer, size, _actualWidth, _actualHeight, _lineLength,
 							_cropLeft, _cropTop, _cropBottom, _cropRight,
 							processFrameIndex, InternalClock::nowPrecise(), _hdrToneMappingEnabled,
-							(_lutBufferInit) ? _lut.data() : nullptr, _qframe, directAccess, _deviceName, _automaticToneMapping.prepare());
+							(_lutBufferInit) ? _lut.data() : nullptr, _qframe, directAccess, _deviceName, nativeRgb ? nullptr : _automaticToneMapping.prepare());
 
 						if (_V4L2WorkerManager.workersCount > 1)
 							_V4L2WorkerManager.workers[i]->start();
