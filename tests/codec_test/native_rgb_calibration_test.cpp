@@ -43,6 +43,14 @@ static int replay(const char* csv,const char* output) {
     std::cout<<"Refinement "<<(refined?"accepted":"rejected; affine fallback")
         <<": byte RMSE "<<m.affineByteRmse<<" -> "<<m.refinedByteRmse
         <<", max "<<m.affineByteMax<<" -> "<<m.refinedByteMax<<std::endl;
+    if(refined) {
+        bool natural=fitNaturalRefinement(samples,m);
+        std::cout<<"Natural "<<(natural?"accepted":"fallback")<<": byte "<<m.refinedByteRmse<<" -> "<<m.naturalByteRmse
+            <<", max "<<m.refinedByteMax<<" -> "<<m.naturalByteMax
+            <<", neutral "<<m.v2NeutralRmse<<" -> "<<m.naturalNeutralRmse
+            <<", OKLab x100 RMS "<<m.v2PerceptualRmse<<" -> "<<m.naturalPerceptualRmse
+            <<", OKLab max "<<m.v2PerceptualMax<<" -> "<<m.naturalPerceptualMax<<std::endl;
+    }
     if(output) {
         std::ofstream o(output,std::ios::binary);std::vector<uint8_t> plane(PlaneBytes);
         for(int b=0;b<256;++b) {fillPlane(m,uint8_t(b),plane.data());o.write(reinterpret_cast<const char*>(plane.data()),plane.size());}
@@ -80,13 +88,41 @@ int main(int argc,char** argv) {
                 auto stillBlack=mapByte(m,uint8_t(std::round(s.front().captured[0]*255)),uint8_t(std::round(s.front().captured[1]*255)),uint8_t(std::round(s.front().captured[2]*255)));
                 assert(stillBlack==black);
             }
+            if(refined) {
+                // The synthetic uniform/limited-range cases do not need a gray-axis model.
+                // Reject it rather than worsening already-good neutral measurements.
+                auto previous=m.refinement;
+                assert(!fitNaturalRefinement(s,m));
+                assert(m.refinement==previous && !m.naturalAccepted);
+            }
             std::cout<<"  refinement "<<(refined?"accepted":"fallback")<<": "<<m.affineByteRmse<<" -> "<<m.refinedByteRmse<<std::endl;
         }
     }
+    // Synthetic gray-axis bias, independent of the private real-device CSV.
     auto samples=generate(0);
+    for(auto& sample:samples) {
+        auto pq=expectedPq(sample.reference);
+        RGB code{.84*pq[0]+.0627,.84*pq[1]+.0627,.84*pq[2]+.0627};
+        auto mm=std::minmax_element(sample.reference.begin(),sample.reference.end());
+        const double w=std::max(0.,1-(*mm.second-*mm.first)/.08);
+        code[1]+=.01*w;code[0]-=.003*w;
+        for(auto& v:code) v=std::round(clip(v)*255)/255;
+        sample.captured=code;
+    }
     Model m; assert(fit(samples,m));
     const Model affine=m;
     assert(fitRefinement(samples,m));
+    const Model v2=m;
+    assert(fitNaturalRefinement(samples,m));
+    assert(m.naturalAccepted && m.naturalEvaluated && m.refinement!=v2.refinement);
+    assert(m.naturalNeutralRmse<m.v2NeutralRmse);
+    assert(m.naturalPerceptualMax<=m.v2PerceptualMax);
+    assert(m.naturalByteMax<=m.refinedByteMax);
+    // OKLab sanity: identity, black/white, and channel sensitivity.
+    assert(perceptualError({.3,.5,.7},{.3,.5,.7})==0);
+    assert(std::abs(perceptualError({0,0,0},{1,1,1})-100)<.001);
+    assert(perceptualError({.5,.5,.5},{.5,.4,.5})>0);
+    std::cout<<"Synthetic tinted-gray V3 accepted: neutral "<<m.v2NeutralRmse<<" -> "<<m.naturalNeutralRmse<<std::endl;
     // Validate the bounded correction and the out-of-support fallback.
     for(int b: {0,16,80,140,200,255}) for(int g: {0,48,100,160,255}) for(int r: {0,40,90,140,250}) {
         const auto old=mapByte(affine,r,g,b), now=mapByte(m,r,g,b);
@@ -101,5 +137,5 @@ int main(int argc,char** argv) {
         std::size_t i=(std::size_t(r)|(std::size_t(g)<<8)|(std::size_t(b)<<16))*3;
         for(int c=0;c<3;++c) assert(lut[i+c]==result[c]);
     }
-    std::cout<<"PASS: HDR10 validation, residual acceptance/fallback, bounded correction, full 48 MiB LUT indexing"<<std::endl;
+    std::cout<<"PASS: HDR10 validation, V2/V3 acceptance/fallback, neutral and perceptual validation, bounded correction and full 48 MiB LUT indexing"<<std::endl;
 }

@@ -24,6 +24,10 @@ struct Model {
     double rgbRmse = 0, rgbMax = 0, baselineRgbRmse = 0;
     std::shared_ptr<const RgbResidualModel> refinement;
     double affineByteRmse = 0, refinedByteRmse = 0, affineByteMax = 0, refinedByteMax = 0;
+    bool naturalAccepted = false, naturalEvaluated = false;
+    double v2PerceptualRmse=0,naturalPerceptualRmse=0,v2PerceptualMax=0,naturalPerceptualMax=0;
+    double v2NeutralRmse=0,naturalNeutralRmse=0,naturalByteRmse=0,naturalByteMax=0;
+
 };
 inline double clip(double x) { return std::clamp(x,0.0,1.0); }
 inline double srgbDecode(double x) { x=clip(x); return x<=0.04045 ? x/12.92 : std::pow((x+0.055)/1.055,2.4); }
@@ -138,6 +142,25 @@ inline bool fit(const std::vector<Sample>& samples,Model& model) {
         && model.rgbRmse<=12.0 && model.rgbMax<=65.0
         && model.rgbRmse<=model.baselineRgbRmse+0.5;
 }
+// OKLab reference conversion: https://bottosson.github.io/posts/oklab/
+// Evaluate emitted SDR code values in a perceptual space (not a display measurement).
+inline RGB toOklab(const RGB& v) {
+    const double r=srgbDecode(v[0]),g=srgbDecode(v[1]),b=srgbDecode(v[2]);
+    const double l=std::cbrt(.4122214708*r+.5363325363*g+.0514459929*b);
+    const double m=std::cbrt(.2119034982*r+.6806995451*g+.1073969566*b);
+    const double s=std::cbrt(.0883024619*r+.2817188376*g+.6299787005*b);
+    return {.2104542553*l+.7936177850*m-.0040720468*s,
+            1.9779984951*l-2.4285922050*m+.4505937099*s,
+            .0259040371*l+.7827717662*m-.8086757660*s};
+}
+inline double perceptualError(const RGB& a,const RGB& b) {
+    auto x=toOklab(a),y=toOklab(b);
+    double d=0;for(int c=0;c<3;++c){double e=(x[c]-y[c])*100;d+=e*e;}
+    return std::sqrt(d);
+}
+inline RGB quantize(const RGB& v) {
+    return {std::lround(clip(v[0])*255)/255.,std::lround(clip(v[1])*255)/255.,std::lround(clip(v[2])*255)/255.};
+}
 // After the original PQ/SDR validation, learn bounded local sRGB residuals from
 // the same 80% training partition. Never use held-out target colours to fit.
 inline bool fitRefinement(const std::vector<Sample>& samples,Model& model) {
@@ -181,6 +204,71 @@ inline bool fitRefinement(const std::vector<Sample>& samples,Model& model) {
        newMax>oldMax || !groupOkay(darkOld,darkNew,darkCount) ||
        !groupOkay(neutralOld,neutralNew,neutralCount)) return false;
     model.refinement=std::move(candidate);
+    return true;
+}
+
+// V3 candidate. Preserve the accepted V2 unless the new perceptual/neutral
+// validation passes; the LUT is still the only artifact used while streaming.
+inline bool fitNaturalRefinement(const std::vector<Sample>& samples,Model& model) {
+    model.naturalAccepted=false;model.naturalEvaluated=false;
+    if(!model.refinement || samples.size()!=17u*17u*17u) return false;
+    std::vector<RGB> capture,mapped,residual;
+    for(std::size_t i=0;i<samples.size();++i) if(i%5!=0) {
+        const auto& s=samples[i];RGB code{},error{};auto base=mapPq(transform(model,s.captured));
+        for(int c=0;c<3;++c){code[c]=s.captured[c]*255;error[c]=s.reference[c]-base[c];}
+        capture.push_back(code);mapped.push_back(base);residual.push_back(error);
+    }
+    auto candidate=std::make_shared<RgbResidualModel>(std::move(capture),std::move(mapped),std::move(residual),true);
+    std::vector<NeutralAnchor> anchors;
+    for(std::size_t i=0;i<samples.size();++i) if(i%5!=0) {
+        const auto& s=samples[i];
+        if(s.reference[0]!=s.reference[1]||s.reference[1]!=s.reference[2]) continue;
+        auto base=mapPq(transform(model,s.captured));
+        auto corrected=candidate->localCorrect(s.captured,base);
+        RGB code{},error{};double level=0;
+        for(int c=0;c<3;++c){code[c]=s.captured[c]*255;error[c]=s.reference[c]-corrected[c];level+=code[c]/3;}
+        anchors.push_back({level,code,error});
+    }
+    if(!candidate->setNeutralAnchors(std::move(anchors))) return false;
+    double oldPercept=0,newPercept=0,oldMax=0,newMax=0,newSq=0,newByteMax=0;
+    double neutralOld=0,neutralNew=0,darkOld=0,darkNew=0,nearOld=0,nearNew=0;
+    std::size_t n=0,neutralCount=0,darkCount=0,nearCount=0;
+    for(std::size_t i=0;i<samples.size();i+=5) {
+        const auto& s=samples[i];auto input=quantize(s.captured);
+        auto base=mapPq(transform(model,input));
+        auto old=quantize(model.refinement->correct(input,base)),now=quantize(candidate->correct(input,base));
+        const double oe=perceptualError(old,s.reference),ne=perceptualError(now,s.reference);
+        oldPercept+=oe*oe;newPercept+=ne*ne;oldMax=std::max(oldMax,oe);newMax=std::max(newMax,ne);
+        const auto mm=std::minmax_element(s.reference.begin(),s.reference.end());
+        for(int c=0;c<3;++c) {
+            const double a=(old[c]-s.reference[c])*255,b=(now[c]-s.reference[c])*255;
+            newSq+=b*b;newByteMax=std::max(newByteMax,std::abs(b));
+            if(*mm.second==*mm.first){neutralOld+=a*a;neutralNew+=b*b;++neutralCount;}
+            if(*mm.second<.25){darkOld+=a*a;darkNew+=b*b;++darkCount;}
+            if(*mm.second-*mm.first<.15){nearOld+=a*a;nearNew+=b*b;++nearCount;}
+        }
+        ++n;
+    }
+    model.v2PerceptualRmse=std::sqrt(oldPercept/n);model.naturalPerceptualRmse=std::sqrt(newPercept/n);
+    model.v2PerceptualMax=oldMax;model.naturalPerceptualMax=newMax;
+    model.naturalByteRmse=std::sqrt(newSq/(3*n));model.naturalByteMax=newByteMax;
+    if(!neutralCount) return false;
+    model.naturalEvaluated=true;
+    model.v2NeutralRmse=std::sqrt(neutralOld/neutralCount);model.naturalNeutralRmse=std::sqrt(neutralNew/neutralCount);
+    const auto groupOkay=[](double old,double now,std::size_t count){
+        return !count||std::sqrt(now/count)<=std::sqrt(old/count)+.10;
+    };
+    // Small code-RMS tolerance permits smoother, more neutral colour rather than chasing
+    // the last code value. Also bound perceptual RMS, require lower gray error and
+    // non-increasing worst perceptual and channel errors.
+    if(!std::isfinite(model.naturalPerceptualRmse)||
+       model.naturalByteRmse>model.refinedByteRmse+.025||
+       model.naturalByteMax>model.refinedByteMax+1e-9||
+       model.naturalPerceptualRmse>model.v2PerceptualRmse+.003||
+       model.naturalPerceptualMax>model.v2PerceptualMax+1e-9||
+       model.naturalNeutralRmse>model.v2NeutralRmse*.90||
+       !groupOkay(darkOld,darkNew,darkCount)||!groupOkay(nearOld,nearNew,nearCount)) return false;
+    model.refinement=std::move(candidate);model.naturalAccepted=true;
     return true;
 }
 

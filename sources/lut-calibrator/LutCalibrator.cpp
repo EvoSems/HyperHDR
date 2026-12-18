@@ -1702,6 +1702,18 @@ void LutCalibrator::calibrateNativeRgb()
 			Info(_log, "Native RGB refinement {}: held-out byte RMSE {:.3f} -> {:.3f}/255; max {:.3f} -> {:.3f}/255",
 				refined ? "accepted" : "rejected (using validated affine model)",
 				model.affineByteRmse, model.refinedByteRmse, model.affineByteMax, model.refinedByteMax);
+			if (refined)
+			{
+				const bool natural = fitNaturalRefinement(samples, model);
+				if (model.naturalEvaluated)
+					Info(_log, "Native RGB V3 natural refinement {}: byte RMSE {:.3f} -> {:.3f}/255; neutral {:.3f} -> {:.3f}/255; OKLab x100 RMS {:.3f} -> {:.3f}",
+						natural ? "accepted" : "rejected (using validated V2)",
+						model.refinedByteRmse, model.naturalByteRmse, model.v2NeutralRmse, model.naturalNeutralRmse,
+						model.v2PerceptualRmse, model.naturalPerceptualRmse);
+				else
+					Info(_log, "Native RGB V3 natural refinement skipped: insufficient monotonic neutral-ramp data; using validated V2");
+			}
+
 		}
 	}
 	if (issue.isEmpty() && !_forcedExit)
